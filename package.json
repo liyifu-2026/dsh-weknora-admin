@@ -1,6 +1,6 @@
 {
   "name": "dsh-weknora-admin",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "icon": "assets/logo.svg",
   "publishConfig": {
     "access": "public"

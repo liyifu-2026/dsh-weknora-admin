@@ -7,6 +7,7 @@ import { WeknoraAdminClient, apply, createTools, getToolAnnotations, resolveConf
 import { assertLosslessJson, assertSupportedSchema, validate } from './helpers/json-schema.mjs'
 
 const NO_ENV = { env: false }
+const APPROVAL_CONTEXT = { agent: { session: {} }, callId: 'tool-call-test' }
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -170,6 +171,81 @@ test('set_document_tags add and remove preserve existing tags before calling PUT
   })
 })
 
+test('set_document_tags replace sends per-document updates instead of the shorthand body', async () => {
+  const requests = []
+  const cfg = resolveConfig({
+    apiKey: 'sk-test',
+    allowedKnowledgeBaseIds: ['kb-1'],
+    tools: { setDocumentTags: true },
+  }, NO_ENV)
+  const client = new WeknoraAdminClient(cfg, async (url, init) => {
+    const reqUrl = new URL(String(url))
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    requests.push({ method: init.method, path: reqUrl.pathname, body })
+    if (init.method === 'GET' && reqUrl.pathname === '/api/v1/knowledge/doc-1') {
+      return jsonResponse({
+        success: true,
+        data: { id: 'doc-1', knowledge_base_id: 'kb-1', title: 'A', tags: [{ id: 'tag-old', name: 'old' }] },
+      })
+    }
+    if (init.method === 'PUT' && reqUrl.pathname === '/api/v1/knowledge/tags') {
+      return jsonResponse({ success: true })
+    }
+    throw new Error(`Unexpected request: ${init.method} ${reqUrl.pathname}`)
+  })
+
+  const tools = new Map(createTools(client, cfg).map(t => [t.name, t]))
+  const replaced = await invoke(tools.get('weknora_admin_set_document_tags'), {
+    knowledge_ids: ['doc-1'],
+    tag_ids: ['tag-new'],
+    mode: 'replace',
+  })
+  assert.equal(replaced.value.updated_count, 1)
+
+  // The deployed servers reject the { knowledge_ids, tag_ids } shorthand with
+  // "Updates failed on the 'required' tag", so replace must resolve the same
+  // per-document updates body that add/remove use.
+  assert.deepEqual(requests.at(-1), {
+    method: 'PUT',
+    path: '/api/v1/knowledge/tags',
+    body: { kb_id: 'kb-1', updates: { 'doc-1': ['tag-new'] } },
+  })
+  await invoke(tools.get('weknora_admin_set_document_tags'), {
+    knowledge_base_id: 'kb-1',
+    knowledge_ids: ['doc-1'],
+    tag_ids: [],
+    mode: 'replace',
+  })
+  assert.deepEqual(requests.at(-1).body, { kb_id: 'kb-1', updates: { 'doc-1': [] } })
+})
+
+test('delete_tag never forwards force and does not advertise it', async () => {
+  const requests = []
+  const cfg = resolveConfig({
+    apiKey: 'sk-test',
+    allowedKnowledgeBaseIds: ['kb-1'],
+    tools: { deleteTag: true },
+  }, NO_ENV)
+  const client = new WeknoraAdminClient(cfg, async (url, init) => {
+    const reqUrl = new URL(String(url))
+    requests.push({ method: init.method, path: reqUrl.pathname, search: reqUrl.search })
+    if (init.method === 'DELETE' && reqUrl.pathname === '/api/v1/knowledge-bases/kb-1/tags/tag-1') {
+      return jsonResponse({ success: true })
+    }
+    throw new Error(`Unexpected request: ${init.method} ${reqUrl.pathname}`)
+  })
+
+  const tools = new Map(createTools(client, cfg).map(t => [t.name, t]))
+  const tool = tools.get('weknora_admin_delete_tag')
+  assert.equal('force' in (tool.parameters.properties ?? {}), false)
+
+  // A caller that still passes force must not get a cascading delete: the flag
+  // is not read at all and never reaches the query string.
+  const out = await invoke(tool, { tag_id: 'tag-1', confirm: true, force: true })
+  assert.deepEqual(out.value, { deleted: true, knowledge_base_id: 'kb-1', tag_id: 'tag-1' })
+  assert.equal(requests.at(-1).search, '')
+})
+
 test('upload_file falls back to agent.session.header.cwd and import_url blocks private URLs', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'weknora-session-upload-'))
   try {
@@ -218,15 +294,25 @@ test('upload_file falls back to agent.session.header.cwd and import_url blocks p
   }
 })
 
-test('save_markdown overwrite and reparse_document enforce confirm: true while create remains frictionless', async () => {
+test('document changes require one DSH approval each, while Markdown creation is immediate', async () => {
   const cfg = resolveConfig({
     apiKey: 'sk-test',
     defaultKnowledgeBaseId: 'kb-allowed',
     allowedKnowledgeBaseIds: ['kb-allowed'],
-    tools: { reparseDocument: true },
+    tools: { reparseDocument: true, deleteDocument: true },
   }, NO_ENV)
+  const approvals = []
+  const writes = []
+  let outcome = 'rejected'
+  let updatedAt = 'before'
+  let changeDuringApproval = false
+  const cancellation = new AbortController()
   const client = new WeknoraAdminClient(cfg, async (url, init) => {
     const reqUrl = new URL(String(url))
+    if (init.method !== 'GET') writes.push(reqUrl.pathname)
+    if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-allowed' && init.method === 'GET') {
+      return jsonResponse({ success: true, data: { id: 'kb-allowed', name: 'Test KB' } })
+    }
     if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-allowed/knowledge/manual' && init.method === 'POST') {
       return jsonResponse({
         success: true,
@@ -236,7 +322,7 @@ test('save_markdown overwrite and reparse_document enforce confirm: true while c
     if (reqUrl.pathname === '/api/v1/knowledge/doc-existing' && init.method === 'GET') {
       return jsonResponse({
         success: true,
-        data: { id: 'doc-existing', knowledge_base_id: 'kb-allowed', title: 'Existing', parse_status: 'completed' },
+        data: { id: 'doc-existing', knowledge_base_id: 'kb-allowed', title: 'Existing', updated_at: updatedAt },
       })
     }
     if (reqUrl.pathname === '/api/v1/knowledge/manual/doc-existing' && init.method === 'PUT') {
@@ -251,33 +337,67 @@ test('save_markdown overwrite and reparse_document enforce confirm: true while c
         data: { id: 'doc-existing', knowledge_base_id: 'kb-allowed', title: 'Existing', parse_status: 'pending' },
       })
     }
+    if (reqUrl.pathname === '/api/v1/knowledge/doc-existing' && init.method === 'DELETE') {
+      return jsonResponse({ success: true })
+    }
     throw new Error(`Unexpected: ${init.method} ${reqUrl.pathname}`)
   })
 
-  const tools = new Map(createTools(client, cfg).map(t => [t.name, t]))
+  const tools = new Map(createTools(client, cfg, async request => {
+    approvals.push(request)
+    if (changeDuringApproval) updatedAt = 'after'
+    if (request.signal === cancellation.signal) cancellation.abort(new Error('Operator cancelled'))
+    return outcome
+  }).map(t => [t.name, t]))
   const saveMd = tools.get('weknora_admin_save_markdown')
   const reparse = tools.get('weknora_admin_reparse_document')
+  const remove = tools.get('weknora_admin_delete_document')
+  const overwrite = { knowledge_id: 'doc-existing', content: '# Replacement' }
+  const reparseArgs = { knowledge_id: 'doc-existing' }
+  const removeArgs = { knowledge_ids: ['doc-existing'] }
 
-  const created = await invoke(saveMd, { title: 'New', content: '# Create without confirm' })
+  const created = await invoke(saveMd, { title: 'New', content: '# New document' })
   assert.equal(created.value.action, 'create_markdown')
+  assert.equal(approvals.length, 0)
+  writes.length = 0
 
+  for (const [tool, args] of [[saveMd, overwrite], [reparse, reparseArgs], [remove, removeArgs]]) {
+    assert.equal('confirm' in tool.parameters.properties, false)
+    await assert.rejects(invoke(tool, { ...args, confirm: true }), /requires an interactive DSH approval/)
+    await assert.rejects(invoke(tool, args, APPROVAL_CONTEXT), /DSH approval rejected/)
+  }
+  outcome = 'unavailable'
+  await assert.rejects(invoke(remove, removeArgs, APPROVAL_CONTEXT), /DSH approval unavailable/)
+  outcome = 'allowed-once'
   await assert.rejects(
-    saveMd.execute({ knowledge_id: 'doc-existing', content: '# Overwrite' }, { signal: AbortSignal.timeout(1000) }),
-    /requires explicit confirm: true/,
+    invoke(reparse, reparseArgs, { ...APPROVAL_CONTEXT, signal: cancellation.signal }),
+    /Operator cancelled/,
   )
-  const updated = await invoke(saveMd, {
-    knowledge_id: 'doc-existing',
-    content: '# Overwrite confirmed',
-    confirm: true,
-  })
+  changeDuringApproval = true
+  await assert.rejects(invoke(saveMd, overwrite, APPROVAL_CONTEXT), /changed during approval/)
+  changeDuringApproval = false
+  await assert.rejects(
+    invoke(saveMd, { ...overwrite, knowledge_base_id: 'kb-other' }, APPROVAL_CONTEXT),
+    /does not match the requested target/,
+  )
+  assert.deepEqual(writes, [])
+  assert.equal(approvals.length, 6)
+  assert.match(approvals[0].reason, /Replace the entire Markdown body.*Test KB.*Existing.*doc-existing/s)
+  assert.equal(approvals[0].agent, APPROVAL_CONTEXT.agent)
+  assert.equal(approvals[0].callId, APPROVAL_CONTEXT.callId)
+
+  const updated = await invoke(saveMd, overwrite, APPROVAL_CONTEXT)
   assert.equal(updated.value.action, 'update_markdown')
-
-  await assert.rejects(
-    reparse.execute({ knowledge_id: 'doc-existing' }, { signal: AbortSignal.timeout(1000) }),
-    /requires explicit confirm: true/,
-  )
-  const reparsed = await invoke(reparse, { knowledge_id: 'doc-existing', confirm: true })
+  const reparsed = await invoke(reparse, reparseArgs, APPROVAL_CONTEXT)
   assert.equal(reparsed.value.action, 'reparse_document')
+  const removed = await invoke(remove, removeArgs, APPROVAL_CONTEXT)
+  assert.equal(removed.value.deleted_count, 1)
+  assert.deepEqual(writes, [
+    '/api/v1/knowledge/manual/doc-existing',
+    '/api/v1/knowledge/doc-existing/reparse',
+    '/api/v1/knowledge/doc-existing',
+  ])
+  assert.equal(approvals.length, 9)
 })
 
 test('all 22 tools validate outputs, enforce allow-lists, confirm flags, and KB delete confirm_name', async () => {
@@ -365,7 +485,7 @@ test('all 22 tools validate outputs, enforce allow-lists, confirm flags, and KB 
       if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-allowed' && init.method === 'GET') {
         return jsonResponse({ success: true, data: { id: 'kb-allowed', name: 'Allowed KB', type: 'document' } })
       }
-      if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-allowed' && init.method === 'PATCH') {
+      if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-allowed' && init.method === 'PUT') {
         return jsonResponse({ success: true, data: { id: 'kb-allowed', name: body.name ?? 'Allowed KB', type: 'document' } })
       }
       if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-allowed' && init.method === 'DELETE') {
@@ -377,7 +497,7 @@ test('all 22 tools validate outputs, enforce allow-lists, confirm flags, and KB 
       throw new Error(`Unhandled route: ${init.method} ${reqUrl.pathname}`)
     })
 
-    const tools = new Map(createTools(client, cfg).map(t => [t.name, t]))
+    const tools = new Map(createTools(client, cfg, async () => 'allowed-once').map(t => [t.name, t]))
 
     await invoke(tools.get('weknora_admin_upload_file'), { file_path: filePath })
     await invoke(tools.get('weknora_admin_import_url'), { url: 'https://example.com/docs' })
@@ -402,11 +522,7 @@ test('all 22 tools validate outputs, enforce allow-lists, confirm flags, and KB 
     await invoke(tools.get('weknora_admin_create_knowledge_base'), { name: 'New KB', chunk_size: 500 })
     await invoke(tools.get('weknora_admin_update_knowledge_base'), { description: 'Updated desc' })
 
-    // Confirm guards must reject without confirm: true
-    await assert.rejects(
-      tools.get('weknora_admin_delete_document').execute({ knowledge_ids: ['doc-md'], confirm: false }, { signal: AbortSignal.timeout(1000) }),
-      /requires explicit confirm: true/,
-    )
+    // Other explicitly enabled deletion tools still require their legacy confirmation fields.
     await assert.rejects(
       tools.get('weknora_admin_delete_chunk').execute({ knowledge_id: 'doc-md', chunk_id: 'chk-1' }, { signal: AbortSignal.timeout(1000) }),
       /requires explicit confirm: true/,
@@ -418,11 +534,11 @@ test('all 22 tools validate outputs, enforce allow-lists, confirm flags, and KB 
 
     // Foreign doc delete blocked by allow-list
     await assert.rejects(
-      tools.get('weknora_admin_delete_document').execute({ knowledge_ids: ['doc-foreign'], confirm: true }, { signal: AbortSignal.timeout(1000) }),
+      invoke(tools.get('weknora_admin_delete_document'), { knowledge_ids: ['doc-foreign'] }, APPROVAL_CONTEXT),
       /not in allowedKnowledgeBaseIds/,
     )
 
-    await invoke(tools.get('weknora_admin_delete_document'), { knowledge_ids: ['doc-md'], confirm: true })
+    await invoke(tools.get('weknora_admin_delete_document'), { knowledge_ids: ['doc-md'] }, APPROVAL_CONTEXT)
     await invoke(tools.get('weknora_admin_delete_chunk'), { knowledge_id: 'doc-md', chunk_id: 'chk-1', confirm: true })
     await invoke(tools.get('weknora_admin_delete_tag'), { tag_id: 'tag-1', confirm: true })
 

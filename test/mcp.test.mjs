@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -9,6 +10,7 @@ import { createMcpServer, serveStdio } from '../dist/mcp.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const mcpBinPath = join(__dirname, '..', 'dist', 'mcp-bin.js')
+const { version: packageVersion } = createRequire(import.meta.url)('../package.json')
 const NO_ENV = { env: false }
 
 function jsonResponse(body, status = 200) {
@@ -23,7 +25,7 @@ test('MCP server handles initialize, ping, tools/list, tools/call, errors, and c
     apiKey: 'sk-test',
     defaultKnowledgeBaseId: 'kb-1',
     allowedKnowledgeBaseIds: ['kb-1'],
-    tools: { listTags: true },
+    tools: { listTags: true, deleteDocument: true, reparseDocument: true },
   }, NO_ENV)
   const client = new WeknoraAdminClient(cfg, async (url, init) => {
     const u = new URL(String(url))
@@ -38,6 +40,9 @@ test('MCP server handles initialize, ping, tools/list, tools/call, errors, and c
         init.signal?.addEventListener('abort', () => reject(init.signal.reason), { once: true })
       })
     }
+    if (u.pathname === '/api/v1/knowledge/doc-1' && init.method === 'GET') {
+      return jsonResponse({ success: true, data: { id: 'doc-1', knowledge_base_id: 'kb-1' } })
+    }
     throw new Error(`Unexpected: ${init.method} ${u.pathname}`)
   })
 
@@ -51,7 +56,7 @@ test('MCP server handles initialize, ping, tools/list, tools/call, errors, and c
   }))
   assert.equal(initRes.result.protocolVersion, '2025-03-26')
   assert.equal(initRes.result.serverInfo.name, 'dsh-weknora-admin')
-  assert.equal(initRes.result.serverInfo.version, '0.5.0')
+  assert.equal(initRes.result.serverInfo.version, packageVersion)
 
   const notif = await server.handleLine(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }))
   assert.equal(notif, undefined)
@@ -64,6 +69,19 @@ test('MCP server handles initialize, ping, tools/list, tools/call, errors, and c
   assert.equal(listRes.result.tools.length, 10)
   const listTagsDesc = listRes.result.tools.find(t => t.name === 'weknora_admin_list_tags')
   assert.equal(listTagsDesc.annotations.readOnlyHint, true)
+  assert.equal(listRes.result.tools.some(t => /_(delete_document|reparse_document)$/.test(t.name)), false)
+
+  const overwrite = await server.handleLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 'overwrite',
+    method: 'tools/call',
+    params: {
+      name: 'weknora_admin_save_markdown',
+      arguments: { knowledge_id: 'doc-1', content: '# Replacement', confirm: true },
+    },
+  }))
+  assert.equal(overwrite.result.isError, true)
+  assert.match(overwrite.result.content[0].text, /requires an interactive DSH approval/)
 
   const callOk = await server.handleLine(JSON.stringify({
     jsonrpc: '2.0',
@@ -182,7 +200,7 @@ test('dist/mcp-bin.js serves stdio NDJSON over real child process and exits 0 on
   const replies = stdout.trim().split('\n').map(line => JSON.parse(line))
   assert.equal(replies.length, 3)
   assert.equal(replies[0].result.protocolVersion, '2025-06-18')
-  // 9 default + 3 destructive enabled via WEKNORA_ADMIN_ENABLE_DESTRUCTIVE=true
-  assert.equal(replies[1].result.tools.length, 12)
+  // 9 defaults + tag/chunk deletes. Document deletion needs DSH.
+  assert.equal(replies[1].result.tools.length, 11)
   assert.deepEqual(replies[2].result, {})
 })

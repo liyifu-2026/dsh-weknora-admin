@@ -281,8 +281,12 @@ export function formatChunkLine(chunk: ChunkSummary): string {
 }
 
 export function formatKnowledgeBaseSummary(kb: KnowledgeBaseSummary): string {
+  // The deployed servers report chunk_count = 0 for every knowledge base, even
+  // ones holding >10k chunks, so a literal "chunks: 0" reads as fact when the
+  // number is simply not populated. Say n/a instead of implying emptiness.
+  const chunkText = kb.chunk_count > 0 ? String(kb.chunk_count) : 'n/a'
   const lines = [
-    `${kb.name} (id: ${kb.knowledge_base_id}, type: ${kb.type}, docs: ${kb.knowledge_count}, chunks: ${kb.chunk_count})`,
+    `${kb.name} (id: ${kb.knowledge_base_id}, type: ${kb.type}, docs: ${kb.knowledge_count}, chunks: ${chunkText})`,
     `  chunk_size=${kb.chunk_size || 'default'}, chunk_overlap=${kb.chunk_overlap}, multimodal=${kb.enable_multimodal}`,
   ]
   const models: string[] = []

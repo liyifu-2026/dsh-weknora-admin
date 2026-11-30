@@ -3,6 +3,7 @@
  * reusing `WeknoraAdminClient` and `createTools` directly.
  */
 
+import { createRequire } from 'node:module'
 import { WeknoraAdminClient } from './client.ts'
 import { resolveConfig, type Config, type ResolvedConfig } from './config.ts'
 import type { ToolDefinition } from './harness.ts'
@@ -10,6 +11,7 @@ import { createTools, getToolAnnotations, type ToolAnnotations } from './tools.t
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'] as const
 const DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
+const { version: packageVersion } = createRequire(import.meta.url)('../package.json') as { version: string }
 
 type JsonRpcId = string | number | null
 
@@ -95,8 +97,12 @@ export class McpServer {
     this.config = isResolvedConfig(rawConfig) ? rawConfig : resolveConfig(rawConfig)
     const client = options.client ?? new WeknoraAdminClient(this.config)
     this.serverName = options.serverName ?? 'dsh-weknora-admin'
-    this.serverVersion = options.serverVersion ?? '0.5.0'
-    this.tools = createTools(client, this.config)
+    this.serverVersion = options.serverVersion ?? packageVersion
+    // Stdio has no DSH approval channel. Markdown creation stays available.
+    this.tools = createTools(client, {
+      ...this.config,
+      tools: { ...this.config.tools, deleteDocument: false, reparseDocument: false },
+    })
     this.toolMap = new Map(this.tools.map(tool => [tool.name, tool]))
   }
 

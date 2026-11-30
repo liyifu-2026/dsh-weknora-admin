@@ -27,6 +27,7 @@ export interface TextContentBlock {
 /** Execution context handed to a tool body. */
 export interface ToolRunContext {
   readonly signal: AbortSignal
+  readonly callId?: string
   readonly agent?: {
     readonly session?: {
       readonly header?: {
@@ -35,6 +36,18 @@ export interface ToolRunContext {
     }
   }
 }
+
+export interface ApprovalRequest {
+  readonly agent: NonNullable<ToolRunContext['agent']>
+  readonly toolName: string
+  readonly callId: string
+  readonly reason: string
+  readonly signal: AbortSignal
+}
+
+export type RequestApproval = (
+  request: ApprovalRequest,
+) => Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'>
 
 /** One registered model-facing tool. */
 export interface ToolDefinition {
@@ -58,6 +71,7 @@ export interface ToolRegistry {
 /** The slice of the Cordis context this plugin injects. */
 export interface HarnessContext {
   readonly tools: ToolRegistry
+  get?(name: 'approval'): { request: RequestApproval } | undefined
   readonly logger?: {
     info(...args: unknown[]): void
     warn(...args: unknown[]): void

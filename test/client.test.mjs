@@ -225,7 +225,10 @@ test('v0.2 document delete, tag update/delete, and KB lifecycle endpoints send e
     if (init.method === 'POST' && u.pathname === '/api/v1/knowledge-bases') {
       return jsonResponse({ success: true, data: { id: 'kb-new', name: body.name, type: body.type ?? 'document' } }, 201)
     }
-    if (init.method === 'PATCH' && u.pathname === '/api/v1/knowledge-bases/kb-new') {
+    if (init.method === 'GET' && u.pathname === '/api/v1/knowledge-bases/kb-new') {
+      return jsonResponse({ success: true, data: { id: 'kb-new', name: 'Wiki', type: 'wiki' } })
+    }
+    if (init.method === 'PUT' && u.pathname === '/api/v1/knowledge-bases/kb-new') {
       return jsonResponse({ success: true, data: { id: 'kb-new', name: body.name ?? 'Renamed KB', type: 'wiki' } })
     }
     if (init.method === 'DELETE' && u.pathname === '/api/v1/knowledge-bases/kb-new') {
@@ -243,8 +246,8 @@ test('v0.2 document delete, tag update/delete, and KB lifecycle endpoints send e
   const tag = await client.updateTag('kb-1', 'tag-1', { name: 'renamed', color: '#111111' }, AbortSignal.timeout(1000))
   assert.equal(tag.name, 'renamed')
 
-  await client.deleteTag('kb-1', 'tag-1', { force: true }, AbortSignal.timeout(1000))
-  assert.equal(calls.at(-1).search, '?force=true')
+  await client.deleteTag('kb-1', 'tag-1', AbortSignal.timeout(1000))
+  assert.equal(calls.at(-1).search, '')
 
   const kb = await client.getKnowledgeBase('kb-1', AbortSignal.timeout(1000))
   assert.equal(kb.name, 'Ops')
@@ -252,8 +255,10 @@ test('v0.2 document delete, tag update/delete, and KB lifecycle endpoints send e
   const createdKb = await client.createKnowledgeBase({ name: 'Wiki', type: 'wiki' }, AbortSignal.timeout(1000))
   assert.equal(createdKb.id, 'kb-new')
 
-  const patchedKb = await client.patchKnowledgeBase('kb-new', { name: 'Renamed KB' }, AbortSignal.timeout(1000))
+  const patchedKb = await client.updateKnowledgeBase('kb-new', { name: 'Renamed KB' }, AbortSignal.timeout(1000))
   assert.equal(patchedKb.name, 'Renamed KB')
+  assert.equal(calls.at(-1).method, 'PUT')
+  assert.equal(calls.at(-1).body.name, 'Renamed KB')
 
   await client.deleteKnowledgeBase('kb-new', AbortSignal.timeout(1000))
   assert.equal(calls.at(-1).method, 'DELETE')

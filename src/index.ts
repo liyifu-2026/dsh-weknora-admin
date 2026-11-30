@@ -31,7 +31,6 @@ export type {
   CreateKnowledgeBaseOptions,
   CreateTagOptions,
   DeleteDocumentResult,
-  DeleteTagOptions,
   ImportUrlOptions,
   IngestionResult,
   KnowledgeBaseRecord,
@@ -70,7 +69,11 @@ export function apply(ctx: HarnessContext, config: unknown): void {
   const resolved = resolveConfig(config as never, { env: process.env })
   const client = new WeknoraAdminClient(resolved)
   const registered: string[] = []
-  for (const definition of createTools(client, resolved)) {
+  // Ask the host approval service directly even when Auto review allows the call.
+  for (const definition of createTools(client, resolved, async request => {
+    const approval = ctx.get?.('approval')
+    return approval === undefined ? 'unavailable' : approval.request(request)
+  })) {
     ctx.tools.register(definition)
     registered.push(definition.name)
   }

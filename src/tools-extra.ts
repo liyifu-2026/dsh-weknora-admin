@@ -2,8 +2,9 @@
 
 import type { ChunkingConfigInput, WeknoraAdminClient } from './client.ts'
 import type { ResolvedConfig } from './config.ts'
+import { APPROVAL_TIME_BUDGET_MS, approveDocumentChange } from './document-approval.ts'
 import { assertKnowledgeBaseAllowed, resolveKnowledgeBaseId } from './guards.ts'
-import type { ToolDefinition } from './harness.ts'
+import type { RequestApproval, ToolDefinition } from './harness.ts'
 import {
   CHUNK_SUMMARY_SCHEMA,
   KB_SUMMARY_SCHEMA,
@@ -50,6 +51,7 @@ export function createExtraTools(
   client: WeknoraAdminClient,
   config: ResolvedConfig,
   scopeNote: string,
+  requestApproval?: RequestApproval,
 ): ToolDefinition[] {
   const prefix = config.toolPrefix
   const tools: ToolDefinition[] = []
@@ -58,14 +60,13 @@ export function createExtraTools(
     const name = `${prefix}_delete_document`
     tools.push({
       name,
-      description: `DESTRUCTIVE: Asynchronously delete 1 to 20 documents (and their chunks/embeddings) from one knowledge base. Requires confirm: true.${scopeNote}`,
+      description: `Delete 1 to 20 specified documents and their chunks and embeddings from one knowledge base. Requires the operator's approval in DSH.${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,
-        required: ['knowledge_ids', 'confirm'],
+        required: ['knowledge_ids'],
         properties: {
           knowledge_ids: { ...STRING_ARRAY, description: 'Document IDs to delete (1..20, must share one KB).' },
-          confirm: { type: 'boolean', description: 'Must be true to execute deletion.' },
         },
       },
       output: {
@@ -87,9 +88,9 @@ export function createExtraTools(
           return text(`Submitted deletion of ${val.deleted_count} document(s) in ${val.knowledge_base_id}${taskInfo}.`)
         },
       },
+      timeoutMs: APPROVAL_TIME_BUDGET_MS + 4 * config.requestTimeoutMs,
       isConcurrencySafe: () => false,
       async execute(args, exec) {
-        requiredConfirm(args, name)
         const knowledgeIds = [...new Set(optionalStringArray(args, 'knowledge_ids', name) ?? [])]
         if (knowledgeIds.length === 0) {
           throw new Error(`${name}: "knowledge_ids" must contain at least one document ID`)
@@ -98,6 +99,9 @@ export function createExtraTools(
           throw new Error(`${name}: "knowledge_ids" accepts at most 20 documents per call`)
         }
         const docs = await Promise.all(knowledgeIds.map(id => client.getDocument(id, exec.signal)))
+        if (docs.some((doc, index) => doc.id !== knowledgeIds[index])) {
+          throw new Error(`${name}: the returned documents do not match the requested targets`)
+        }
         const firstDoc = docs[0]
         if (!firstDoc) throw new Error(`${name}: no documents found`)
         const kbId = firstDoc.knowledge_base_id
@@ -109,6 +113,10 @@ export function createExtraTools(
             )
           }
         }
+        await approveDocumentChange(
+          client, requestApproval, exec, name, [firstDoc, ...docs.slice(1)],
+          `Delete ${docs.length} document(s), including their chunks and embeddings.`,
+        )
         const res = knowledgeIds.length === 1
           ? await client.deleteDocument(knowledgeIds[0]!, exec.signal)
           : await client.batchDeleteDocuments(kbId, knowledgeIds, exec.signal)
@@ -186,7 +194,7 @@ export function createExtraTools(
     const name = `${prefix}_delete_tag`
     tools.push({
       name,
-      description: `DESTRUCTIVE: Delete a tag from a WeKnora knowledge base. Requires confirm: true.${scopeNote}`,
+      description: `Delete an unused knowledge base tag. Requires confirm: true. WeKnora rejects deletion while a document or FAQ entry references the tag.${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -194,7 +202,6 @@ export function createExtraTools(
         properties: {
           knowledge_base_id: { type: 'string', description: 'Target knowledge base ID (uses default if omitted).' },
           tag_id: { type: 'string', description: 'Tag UUID or integer seq_id.' },
-          force: { type: 'boolean', description: 'Force delete even when documents reference this tag (default false).' },
           confirm: { type: 'boolean', description: 'Must be true to execute deletion.' },
         },
       },
@@ -202,17 +209,16 @@ export function createExtraTools(
         schema: {
           type: 'object',
           additionalProperties: false,
-          required: ['deleted', 'knowledge_base_id', 'tag_id', 'force'],
+          required: ['deleted', 'knowledge_base_id', 'tag_id'],
           properties: {
             deleted: { type: 'boolean' },
             knowledge_base_id: { type: 'string' },
             tag_id: { type: 'string' },
-            force: { type: 'boolean' },
           },
         },
         render(_args, raw) {
-          const val = raw as { knowledge_base_id: string, tag_id: string, force: boolean }
-          return text(`Deleted tag ${val.tag_id} in ${val.knowledge_base_id}${val.force ? ' (forced)' : ''}.`)
+          const val = raw as { knowledge_base_id: string, tag_id: string }
+          return text(`Deleted tag ${val.tag_id} in ${val.knowledge_base_id}.`)
         },
       },
       isConcurrencySafe: () => false,
@@ -220,9 +226,8 @@ export function createExtraTools(
         requiredConfirm(args, name)
         const kbId = resolveKnowledgeBaseId(optionalString(args, 'knowledge_base_id'), config, name)
         const tagId = requiredString(args, 'tag_id', name)
-        const force = optionalBoolean(args, 'force') ?? false
-        await client.deleteTag(kbId, tagId, { force }, exec.signal)
-        return { deleted: true, knowledge_base_id: kbId, tag_id: tagId, force }
+        await client.deleteTag(kbId, tagId, exec.signal)
+        return { deleted: true, knowledge_base_id: kbId, tag_id: tagId }
       },
     })
   }
@@ -526,7 +531,7 @@ export function createExtraTools(
     const name = `${prefix}_update_knowledge_base`
     tools.push({
       name,
-      description: `Patch settings of an existing WeKnora knowledge base (requires manage_kbs capability).${scopeNote}`,
+      description: `Update settings of an existing WeKnora knowledge base (requires manage_kbs capability). Omitted fields keep their current values: the client reads the knowledge base first and sends a full PUT body, because the server exposes PUT only and requires "name".${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -570,7 +575,7 @@ export function createExtraTools(
         ) {
           throw new Error(`${name}: provide at least one field to update`)
         }
-        const kb = await client.patchKnowledgeBase(kbId, {
+        const kb = await client.updateKnowledgeBase(kbId, {
           name: kbName,
           description,
           embeddingModelId,

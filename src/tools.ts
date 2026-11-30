@@ -3,13 +3,14 @@
 import path from 'node:path'
 import type { KnowledgeRecord, SearchResultRecord, WeknoraAdminClient } from './client.ts'
 import type { ResolvedConfig } from './config.ts'
+import { APPROVAL_TIME_BUDGET_MS, approveDocumentChange } from './document-approval.ts'
 import {
   assertKnowledgeBaseAllowed,
   assertSafeImportUrl,
   resolveKnowledgeBaseId,
   resolveSafeUploadPath,
 } from './guards.ts'
-import type { JsonSchemaNode, ToolDefinition } from './harness.ts'
+import type { JsonSchemaNode, RequestApproval, ToolDefinition } from './harness.ts'
 import {
   DOCUMENT_SUMMARY_SCHEMA,
   KB_SUMMARY_SCHEMA,
@@ -24,7 +25,6 @@ import {
   optionalStringMap,
   projectDocument,
   projectKnowledgeBase,
-  requiredConfirm,
   requiredString,
   text,
   type DocumentSummary,
@@ -161,7 +161,11 @@ interface SearchHitSummary {
 }
 
 /** Build the configured DSH / MCP admin and ingestion tools. */
-export function createTools(client: WeknoraAdminClient, config: ResolvedConfig): ToolDefinition[] {
+export function createTools(
+  client: WeknoraAdminClient,
+  config: ResolvedConfig,
+  requestApproval?: RequestApproval,
+): ToolDefinition[] {
   const prefix = config.toolPrefix
   const scopeNote = config.allowedKnowledgeBaseIds.length > 0
     ? ` Restricted to knowledge base(s): ${config.allowedKnowledgeBaseIds.join(', ')}.`
@@ -562,19 +566,18 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
     const name = `${prefix}_save_markdown`
     tools.push({
       name,
-      description: `Create a new manual Markdown document, or OVERWRITE an existing one in full when knowledge_id is passed (overwriting requires confirm: true). Defaults status to "publish" so it is indexed.${scopeNote}`,
+      description: `Create a new manual Markdown document. Passing knowledge_id replaces the entire existing document and requires the operator's approval in DSH. Defaults status to "publish" so it is indexed.${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,
         required: ['content'],
         properties: {
-          knowledge_base_id: { type: 'string', description: 'Target KB ID when creating a new document.' },
-          knowledge_id: { type: 'string', description: 'Existing manual document ID to replace in full (requires confirm: true; omit to create).' },
+          knowledge_base_id: { type: 'string', description: 'Target KB ID for creation, or expected KB ID for overwrite.' },
+          knowledge_id: { type: 'string', description: 'Existing manual document ID to replace in full. Omit to create.' },
           title: { type: 'string', description: 'Document title.' },
           content: { type: 'string', description: 'Complete Markdown body (not a diff when updating).' },
           status: { type: 'string', enum: ['publish', 'draft'], description: '"publish" indexes the document (default); "draft" keeps it unindexed.' },
           tag_ids: { ...STRING_ARRAY, description: 'Tag IDs to set on the document.' },
-          confirm: { type: 'boolean', description: 'Must be true when knowledge_id is set (replaces entire document body).' },
           wait: { type: 'boolean', description: 'Wait for parsing/indexing to complete.' },
         },
       },
@@ -584,16 +587,12 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
           return text(renderIngestionOutcome(raw as Parameters<typeof renderIngestionOutcome>[0]))
         },
       },
-      timeoutMs: config.pollTimeoutMs + 10_000,
+      timeoutMs: APPROVAL_TIME_BUDGET_MS + config.pollTimeoutMs + 4 * config.requestTimeoutMs,
       isConcurrencySafe: () => false,
       async execute(args, exec) {
         const content = requiredString(args, 'content', name)
         const knowledgeId = optionalString(args, 'knowledge_id')
-        if (knowledgeId !== undefined && argRecord(args)['confirm'] !== true) {
-          throw new Error(
-            `${name}: overwriting existing document "${knowledgeId}" replaces its entire body and requires explicit confirm: true`,
-          )
-        }
+        const expectedKbId = optionalString(args, 'knowledge_base_id')
         const statusRaw = optionalString(args, 'status')
         const status: 'draft' | 'publish' = statusRaw === 'draft' ? 'draft' : 'publish'
         const title = optionalString(args, 'title')
@@ -603,10 +602,18 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
         let doc: KnowledgeRecord
         if (knowledgeId !== undefined) {
           const existing = await client.getDocument(knowledgeId, exec.signal)
+          if (existing.id !== knowledgeId || (expectedKbId !== undefined && existing.knowledge_base_id !== expectedKbId)) {
+            throw new Error(`${name}: document "${knowledgeId}" does not match the requested target`)
+          }
           assertKnowledgeBaseAllowed(existing.knowledge_base_id, config)
+          const titleChange = title === undefined ? '' : ` New title: ${JSON.stringify(title)}.`
+          await approveDocumentChange(
+            client, requestApproval, exec, name, [existing],
+            `Replace the entire Markdown body (${content.length} characters) and save as ${status}.${titleChange}`,
+          )
           doc = await client.updateManualDocument(knowledgeId, { title, content, status, tagIds }, exec.signal)
         } else {
-          const kbId = resolveKnowledgeBaseId(optionalString(args, 'knowledge_base_id'), config, name)
+          const kbId = resolveKnowledgeBaseId(expectedKbId, config, name)
           doc = await client.createManualDocument(kbId, { title, content, status, tagIds }, exec.signal)
         }
         const finalState = await resolveAfterIngestion(
@@ -632,14 +639,13 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
     const name = `${prefix}_reparse_document`
     tools.push({
       name,
-      description: `DESTRUCTIVE OVERWRITE: Re-enqueue parsing and indexing for an existing document, discarding any manual chunk edits. Requires confirm: true.${scopeNote}`,
+      description: `Rebuild the existing document's chunks and index, discarding manual chunk edits. Requires the operator's approval in DSH.${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,
-        required: ['knowledge_id', 'confirm'],
+        required: ['knowledge_id'],
         properties: {
           knowledge_id: { type: 'string', description: 'Document ID to reparse.' },
-          confirm: { type: 'boolean', description: 'Must be true to reparse and discard manual chunk edits.' },
           wait: { type: 'boolean', description: 'Wait for reparsing to reach a terminal status.' },
         },
       },
@@ -649,13 +655,19 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
           return text(renderIngestionOutcome(raw as Parameters<typeof renderIngestionOutcome>[0]))
         },
       },
-      timeoutMs: config.pollTimeoutMs + 10_000,
+      timeoutMs: APPROVAL_TIME_BUDGET_MS + config.pollTimeoutMs + 4 * config.requestTimeoutMs,
       isConcurrencySafe: () => false,
       async execute(args, exec) {
-        requiredConfirm(args, name)
         const knowledgeId = requiredString(args, 'knowledge_id', name)
         const existing = await client.getDocument(knowledgeId, exec.signal)
+        if (existing.id !== knowledgeId) {
+          throw new Error(`${name}: document "${knowledgeId}" does not match the requested target`)
+        }
         assertKnowledgeBaseAllowed(existing.knowledge_base_id, config)
+        await approveDocumentChange(
+          client, requestApproval, exec, name, [existing],
+          'Rebuild this document’s chunks and index. Manual chunk edits will be discarded and chunk IDs may change.',
+        )
         const doc = await client.reparseDocument(knowledgeId, exec.signal)
         const wait = optionalBoolean(args, 'wait') ?? false
         const finalState = await resolveAfterIngestion(client, doc, wait, false, undefined, exec.signal)
@@ -806,7 +818,7 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
         additionalProperties: false,
         required: ['knowledge_ids', 'tag_ids'],
         properties: {
-          knowledge_base_id: { type: 'string', description: 'Target knowledge base ID (optional when mode is add/remove; inferred from the documents).' },
+          knowledge_base_id: { type: 'string', description: 'Target knowledge base ID. Inferred from the documents when omitted.' },
           knowledge_ids: { ...STRING_ARRAY, description: 'Document IDs to update (1..20).' },
           tag_ids: { ...STRING_ARRAY, description: 'Tag IDs to add, remove, or set (0..50).' },
           mode: {
@@ -861,21 +873,7 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
         if (modeRaw !== 'add' && modeRaw !== 'remove' && modeRaw !== 'replace') {
           throw new Error(`${name}: "mode" must be "add", "remove", or "replace"`)
         }
-        const explicitKbId = optionalString(args, 'knowledge_base_id')
-
-        if (modeRaw === 'replace') {
-          const kbId = resolveKnowledgeBaseId(explicitKbId, config, name)
-          await client.setDocumentTagsBatch({ kb_id: kbId, knowledge_ids: knowledgeIds, tag_ids: tagIds }, exec.signal)
-          return {
-            knowledge_base_id: kbId,
-            mode: modeRaw,
-            updated_count: knowledgeIds.length,
-            knowledge_ids: knowledgeIds,
-            tag_ids: tagIds,
-          }
-        }
-
-        if (tagIds.length === 0) {
+        if (modeRaw !== 'replace' && tagIds.length === 0) {
           throw new Error(`${name}: "tag_ids" must be non-empty when mode is "${modeRaw}"`)
         }
 
@@ -884,7 +882,7 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
         if (!firstDoc) {
           throw new Error(`${name}: no documents loaded`)
         }
-        const kbId = explicitKbId ?? firstDoc.knowledge_base_id
+        const kbId = optionalString(args, 'knowledge_base_id') ?? firstDoc.knowledge_base_id
         assertKnowledgeBaseAllowed(kbId, config)
 
         const updates: Record<string, string[]> = {}
@@ -894,6 +892,10 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
             throw new Error(
               `${name}: document "${doc.id}" belongs to "${doc.knowledge_base_id}", expected "${kbId}"`,
             )
+          }
+          if (modeRaw === 'replace') {
+            updates[doc.id] = tagIds
+            continue
           }
           const existing = Array.isArray(doc.tags) ? doc.tags.map(t => t.id).filter(Boolean) : []
           updates[doc.id] = modeRaw === 'add'
@@ -913,6 +915,6 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
     })
   }
 
-  tools.push(...createExtraTools(client, config, scopeNote))
+  tools.push(...createExtraTools(client, config, scopeNote, requestApproval))
   return tools
 }

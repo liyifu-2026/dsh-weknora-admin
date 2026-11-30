@@ -1,6 +1,6 @@
 # dsh-weknora-admin
 
-[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）的 [WeKnora](https://github.com/Tencent/WeKnora) 知识库入库与管理插件（**v0.5.0**），同时内置零运行依赖（除插件表单 schema `@deepseek-ai/schemastery` 外无额外三方库）的 **stdio MCP Server**（`dsh-weknora-admin-mcp`），兼顾只读盘点/召回验收与日常入库治理。
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）的 [WeKnora](https://github.com/Tencent/WeKnora) 知识库入库与管理插件，内置 stdio MCP Server（`dsh-weknora-admin-mcp`），支持知识库盘点、召回验收、入库和日常维护。
 
 ## 安装
 
@@ -76,7 +76,7 @@ export WEKNORA_ADMIN_ALLOWED_UPLOAD_ROOTS=/path/to/docs # 可选：本地上传�
 export WEKNORA_ADMIN_ALLOW_PRIVATE_URLS=true           # 可选：允许 import_url 访问内网/回环地址（默认 false）
 ```
 
-工具分组快捷开关（插件与 MCP 通用，默认全部 `false`）：
+工具分组快捷开关（默认全部 `false`，文档删除和重解析在 DSH 中可用）：
 
 ```sh
 export WEKNORA_ADMIN_ENABLE_TAGS=true            # 开启 list_tags / create_tag / update_tag / set_document_tags
@@ -148,7 +148,7 @@ export WEKNORA_ADMIN_TOOLS_JSON='{"updateChunk":true}' # 精细覆盖单个开�
 | `weknora_admin_get_document` | `GET /knowledge/:id` | 查询文档元数据与解析进度，支持 `wait: true` 轮询至终态 |
 | `weknora_admin_upload_file` | `POST /knowledge-bases/:id/knowledge/file` | 上传本地文件（校验 `allowedUploadRoots`/会话工作区 与 `maxUploadBytes`），409 重复返回已有文档 |
 | `weknora_admin_import_url` | `POST /knowledge-bases/:id/knowledge/url` | 抓取公开 `http/https` URL 入库（默认拒绝回环/内网 IP），409 重复返回已有文档 |
-| `weknora_admin_save_markdown` | `POST /knowledge-bases/:id/knowledge/manual` / `PUT /knowledge/manual/:id` | 新建手工 Markdown（默认 `status: "publish"` 直接索引）；传 `knowledge_id` **整篇覆盖**时须显式 `confirm: true` |
+| `weknora_admin_save_markdown` | `POST /knowledge-bases/:id/knowledge/manual` / `PUT /knowledge/manual/:id` | 新建手工 Markdown（默认 `status: "publish"` 直接索引）。传 `knowledge_id` 整篇覆盖时须经 DSH 人工批准 |
 | `weknora_admin_list_chunks` | `GET /chunks/:knowledge_id` | 列出文档的分块、修订号与启用状态 |
 | `weknora_admin_get_chunk` | `GET /chunks/by-id/:id` | 读取单个分块完整内容与 `content_revision` |
 
@@ -156,18 +156,18 @@ export WEKNORA_ADMIN_TOOLS_JSON='{"updateChunk":true}' # 精细覆盖单个开�
 
 | 工具 | WeKnora 接口 | 风险 / 确认要求 | 说明 |
 |---|---|---|---|
-| `weknora_admin_reparse_document` | `POST /knowledge/:id/reparse` | `DESTRUCTIVE OVERWRITE` + `confirm: true` | 重新解析切分文档，会清空人工编辑过的 chunk 修改 |
+| `weknora_admin_reparse_document` | `POST /knowledge/:id/reparse` | DSH 人工批准 | 重新解析切分文档，会清空人工编辑过的 chunk 修改 |
 | `weknora_admin_list_tags` | `GET /knowledge-bases/:id/tags` | 只读 | 列出知识库下标签与引用文档数 |
 | `weknora_admin_create_tag` | `POST /knowledge-bases/:id/tags` | 新增 | 在知识库下创建新标签 |
 | `weknora_admin_update_tag` | `PUT /knowledge-bases/:id/tags/:tag_id` | 幂等修改 | 重命名或修改标签颜色/排序 |
 | `weknora_admin_set_document_tags` | `PUT /knowledge/tags` | 修改文档关联 | 支持 `add` / `remove` / `replace`；`add`/`remove` 自动先读再改，避免覆盖已有标签 |
 | `weknora_admin_update_chunk` | `PUT /chunks/:knowledge_id/:id` | 乐观锁 | 编辑分块正文或启停 `is_enabled`（必须传 `expected_revision`） |
 | `weknora_admin_get_knowledge_base` | `GET /knowledge-bases/:id` | 只读 | 查看知识库设置（`chunk_size`、`chunk_overlap`、`multimodal`、模型、分隔符、描述）与计数；注：KB 级 `chunk_count` 可能滞后或返回 0，精确计数请以 `list_chunks` 为准 |
-| `weknora_admin_delete_document` | `DELETE /knowledge/:id` / `POST /knowledge/batch-delete` | `DESTRUCTIVE` + `confirm: true` | 异步删除 1～20 篇同库文档 |
+| `weknora_admin_delete_document` | `DELETE /knowledge/:id` / `POST /knowledge/batch-delete` | DSH 人工批准 | 异步删除 1～20 篇同库文档 |
 | `weknora_admin_delete_chunk` | `DELETE /chunks/:knowledge_id/:id` | `DESTRUCTIVE` + `confirm: true` | 删除单个分块 |
-| `weknora_admin_delete_tag` | `DELETE /knowledge-bases/:id/tags/:tag_id` | `DESTRUCTIVE` + `confirm: true` | 删除标签（可选 `force: true`） |
+| `weknora_admin_delete_tag` | `DELETE /knowledge-bases/:id/tags/:tag_id` | `DESTRUCTIVE` + `confirm: true` | 仅删除无引用的标签 |
 | `weknora_admin_create_knowledge_base` | `POST /knowledge-bases` | 需 `manage_kbs` | 新建文档 / FAQ / Wiki 知识库 |
-| `weknora_admin_update_knowledge_base` | `PATCH /knowledge-bases/:id` | 需 `manage_kbs` | 更新知识库名称、描述、摘要模型或分块配置 |
+| `weknora_admin_update_knowledge_base` | `PUT /knowledge-bases/:id` | 需 `manage_kbs` | 更新知识库名称、描述、摘要模型或分块配置 |
 | `weknora_admin_delete_knowledge_base` | `DELETE /knowledge-bases/:id` | `DESTRUCTIVE` + 精确 `confirm_name` | 永久删除整库，禁止回退默认库且必须显式传 `knowledge_base_id` |
 
 ## 安全护栏
@@ -176,7 +176,10 @@ export WEKNORA_ADMIN_TOOLS_JSON='{"updateChunk":true}' # 精细覆盖单个开�
 - **写白名单 (`allowedKnowledgeBaseIds`)**：配置后，包括 `get_chunk`、`update_chunk`、`delete_*` 在内的所有操作都会先校验目标所属知识库。
 - **上传路径边界 (`allowedUploadRoots`)**：通过 `realpath` 解析真实路径后再检查目录边界与大小上限（`maxUploadBytes`），未配置时优先约束在当前会话工作区内。说明：`realpath -> stat -> readFile` 顺序执行，在存在本地并发写权限的极限场景下理论上仍存在 TOCTOU 竞态窗口。
 - **URL 抓取防护 (`assertSafeImportUrl`)**：拒绝非 `http/https` 协议，并在未开启 `allowPrivateImportUrls` 时拦截 `localhost`、`.local`、链路本地地址（含云元数据 `169.254.169.254`）、RFC1918 私网 IP 及 IPv4-mapped IPv6（DNS 重绑定 SSRF 仍由 WeKnora 服务端兜底）。
-- **高危与覆盖操作确认**：所有 `delete_*`、`reparse_document` 以及 `save_markdown` 传入 `knowledge_id` 整篇覆盖时均强制要求 `confirm: true`（删库还要求 `confirm_name` 精确匹配库名）。
+- **文档操作审批**。文档删除、重解析和 Markdown 整篇覆盖先在 DSH 请求一次性批准，显示知识库、每篇文档和操作影响。拒绝、取消或缺少审批通道时，插件会停止。批准后再次检查目标文档。启用删除或重解析时，分别设置 `tools.deleteDocument` 或 `tools.reparseDocument`。独立 stdio MCP 支持新建 Markdown，其余三种文档操作需要在装有审批服务的 DSH 会话中执行。
+- **其他可选删除工具**。单分块删除、无引用标签删除和删库仍使用各自的显式确认参数，默认关闭。
+
+从 0.5.x 升级时，删文档、重解析及整篇覆盖应移除调用参数中的 `confirm`，改由 DSH 会话审批。直接使用 JavaScript 客户端时，删标签使用 `deleteTag(kbId, tagId, signal)`，批量设置标签使用 `{ kb_id, updates }`。
 
 ## 开发与桌面端更新流程
 

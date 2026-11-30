@@ -197,10 +197,6 @@ export interface UpdateTagOptions {
   sortOrder?: number | undefined
 }
 
-export interface DeleteTagOptions {
-  force?: boolean | undefined
-}
-
 export interface ListChunksOptions {
   page?: number | undefined
   pageSize?: number | undefined
@@ -249,9 +245,10 @@ export interface SearchOptions {
   knowledgeIds?: string[] | undefined
 }
 
-export type SetDocumentTagsPayload =
-  | { kb_id: string, knowledge_ids: string[], tag_ids: string[] }
-  | { kb_id: string, updates: Record<string, string[]> }
+export interface SetDocumentTagsPayload {
+  kb_id: string
+  updates: Record<string, string[]>
+}
 
 /** Raised for any non-2xx response (other than handled 409 duplicates) or transport failure. */
 export class WeknoraApiError extends Error {
@@ -755,30 +752,22 @@ export class WeknoraAdminClient {
     return envelope.data
   }
 
-  /** `DELETE /knowledge-bases/:id/tags/:tag_id` */
-  async deleteTag(
-    kbId: string,
-    tagId: string,
-    opts: DeleteTagOptions,
-    signal: AbortSignal,
-  ): Promise<void> {
-    const query: Record<string, QueryValue> = {
-      force: opts.force ? 'true' : undefined,
-    }
+  /** Delete an unused tag. WeKnora rejects deletion while the tag is referenced. */
+  async deleteTag(kbId: string, tagId: string, signal: AbortSignal): Promise<void> {
     await this.request<unknown>(
       'DELETE',
       `/knowledge-bases/${encodeURIComponent(kbId)}/tags/${encodeURIComponent(tagId)}`,
-      { query },
+      {},
       signal,
     )
   }
 
   /** `PUT /knowledge/tags` */
   async setDocumentTagsBatch(
-    payload: SetDocumentTagsPayload,
+    { kb_id, updates }: SetDocumentTagsPayload,
     signal: AbortSignal,
   ): Promise<void> {
-    await this.request<unknown>('PUT', '/knowledge/tags', { json: payload }, signal)
+    await this.request<unknown>('PUT', '/knowledge/tags', { json: { kb_id, updates } }, signal)
   }
 
   /** `GET /chunks/:knowledge_id` */
@@ -927,29 +916,67 @@ export class WeknoraAdminClient {
     return envelope.data
   }
 
-  /** `PATCH /knowledge-bases/:id` */
-  async patchKnowledgeBase(
+  /**
+   * `PUT /knowledge-bases/:id`
+   *
+   * WeKnora registers PUT only — there is no PATCH route on knowledge-bases, so
+   * a PATCH always 404s. `name` is also a required field of the update body,
+   * which makes this endpoint a full replace rather than a patch: read the
+   * current record and merge the caller's fields over it, otherwise a partial
+   * body is rejected (400) or silently clears fields.
+   *
+   * Two body shapes are emitted because the server generations disagree about
+   * where settings live: 0.9.x reads `config.{chunking_config, embedding_model_id,
+   * summary_model_id}`, older builds read the same keys at the top level. Both
+   * carry identical values and Go ignores unknown keys, so either server applies
+   * the same change.
+   */
+  async updateKnowledgeBase(
     kbId: string,
     opts: PatchKnowledgeBaseOptions,
     signal: AbortSignal,
   ): Promise<KnowledgeBaseRecord> {
-    const payload: Record<string, unknown> = {}
-    if (opts.name !== undefined) payload['name'] = opts.name
-    if (opts.description !== undefined) payload['description'] = opts.description
-    if (opts.embeddingModelId !== undefined) payload['embedding_model_id'] = opts.embeddingModelId
-    if (opts.summaryModelId !== undefined) payload['summary_model_id'] = opts.summaryModelId
-    if (opts.chunkingConfig !== undefined) payload['chunking_config'] = opts.chunkingConfig
+    const current = await this.getKnowledgeBase(kbId, signal)
+
+    const name = opts.name ?? current.name
+    if (!name) {
+      throw new WeknoraApiError(`PUT /knowledge-bases/${kbId}: current knowledge base has no name to merge`)
+    }
+    const description = opts.description ?? current.description ?? ''
+    const embeddingModelId = opts.embeddingModelId ?? current.embedding_model_id
+    const summaryModelId = opts.summaryModelId ?? current.summary_model_id
+    const chunkingConfig = opts.chunkingConfig ?? current.chunking_config
+
+    const config: Record<string, unknown> = {}
+    if (chunkingConfig !== undefined) config['chunking_config'] = chunkingConfig
+    if (embeddingModelId !== undefined) config['embedding_model_id'] = embeddingModelId
+    if (summaryModelId !== undefined) config['summary_model_id'] = summaryModelId
+
+    const payload: Record<string, unknown> = { name, description }
+    if (Object.keys(config).length > 0) payload['config'] = config
+    if (embeddingModelId !== undefined) payload['embedding_model_id'] = embeddingModelId
+    if (summaryModelId !== undefined) payload['summary_model_id'] = summaryModelId
+    if (chunkingConfig !== undefined) payload['chunking_config'] = chunkingConfig
 
     const { envelope } = await this.request<KnowledgeBaseRecord>(
-      'PATCH',
+      'PUT',
       `/knowledge-bases/${encodeURIComponent(kbId)}`,
       { json: payload },
       signal,
     )
     if (!envelope.data || typeof envelope.data !== 'object') {
-      throw new WeknoraApiError(`PATCH /knowledge-bases/${kbId} returned no payload`)
+      throw new WeknoraApiError(`PUT /knowledge-bases/${kbId} returned no payload`)
     }
     return envelope.data
+  }
+
+  /** @deprecated Use {@link updateKnowledgeBase}; kept for callers written against the old name. */
+  async patchKnowledgeBase(
+    kbId: string,
+    opts: PatchKnowledgeBaseOptions,
+    signal: AbortSignal,
+  ): Promise<KnowledgeBaseRecord> {
+    return this.updateKnowledgeBase(kbId, opts, signal)
   }
 
   /** `DELETE /knowledge-bases/:id` */
