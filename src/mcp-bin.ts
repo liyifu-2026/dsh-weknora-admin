@@ -26,9 +26,9 @@ function printHelp(): void {
       '  WEKNORA_ADMIN_ENABLE_DESTRUCTIVE    Set "true" to enable delete_document/chunk/tag',
       '  WEKNORA_ADMIN_ENABLE_KB_MANAGEMENT  Set "true" to enable get/create/update_knowledge_base',
       '  WEKNORA_ADMIN_ENABLE_DELETE_KB      Set "true" to enable delete_knowledge_base',
-      '  WEKNORA_ADMIN_TOOLS_JSON            Optional JSON object overriding any of the 20 tool toggles',
+      '  WEKNORA_ADMIN_TOOLS_JSON            Optional JSON object overriding any of the 22 tool toggles',
       '',
-      'By default only 7 core ingestion/inspection tools are registered (13 remain opt-in).',
+      'By default 9 core discovery/search/ingestion/inspection tools are registered (13 remain opt-in).',
       '',
     ].join('\n'),
   )

@@ -95,7 +95,7 @@ export class McpServer {
     this.config = isResolvedConfig(rawConfig) ? rawConfig : resolveConfig(rawConfig)
     const client = options.client ?? new WeknoraAdminClient(this.config)
     this.serverName = options.serverName ?? 'dsh-weknora-admin'
-    this.serverVersion = options.serverVersion ?? '0.4.0'
+    this.serverVersion = options.serverVersion ?? '0.5.0'
     this.tools = createTools(client, this.config)
     this.toolMap = new Map(this.tools.map(tool => [tool.name, tool]))
   }

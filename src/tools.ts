@@ -1,7 +1,7 @@
 /** Model-facing write/admin tools contributed to `ctx.tools` and MCP `tools/list`. */
 
 import path from 'node:path'
-import type { KnowledgeRecord, WeknoraAdminClient } from './client.ts'
+import type { KnowledgeRecord, SearchResultRecord, WeknoraAdminClient } from './client.ts'
 import type { ResolvedConfig } from './config.ts'
 import {
   assertKnowledgeBaseAllowed,
@@ -12,19 +12,23 @@ import {
 import type { JsonSchemaNode, ToolDefinition } from './harness.ts'
 import {
   DOCUMENT_SUMMARY_SCHEMA,
+  KB_SUMMARY_SCHEMA,
   STRING_ARRAY,
   argRecord,
   formatDocumentLine,
+  formatKnowledgeBaseSummary,
   optionalBoolean,
   optionalPositiveInt,
   optionalString,
   optionalStringArray,
   optionalStringMap,
   projectDocument,
+  projectKnowledgeBase,
   requiredConfirm,
   requiredString,
   text,
   type DocumentSummary,
+  type KnowledgeBaseSummary,
 } from './tools-common.ts'
 import { createExtraTools } from './tools-extra.ts'
 
@@ -57,6 +61,8 @@ const INGESTION_OUTPUT_SCHEMA: JsonSchemaNode = {
 }
 
 const READ_ONLY_SUFFIXES = new Set([
+  'list_knowledge_bases',
+  'search',
   'list_documents',
   'get_document',
   'list_tags',
@@ -129,6 +135,31 @@ function renderIngestionOutcome(value: {
   return `${header}\n${formatDocumentLine(value.document)}`
 }
 
+function clipText(value: string, maxChars: number): { text: string, truncated: boolean } {
+  if (value.length <= maxChars) return { text: value, truncated: false }
+  return { text: `${value.slice(0, maxChars)}…`, truncated: true }
+}
+
+function searchDocumentLabel(hit: SearchResultRecord): string {
+  const title = typeof hit.knowledge_title === 'string' ? hit.knowledge_title.trim() : ''
+  if (title !== '') return title
+  const filename = typeof hit.knowledge_filename === 'string' ? hit.knowledge_filename.trim() : ''
+  if (filename !== '') return filename
+  const id = typeof hit.knowledge_id === 'string' ? hit.knowledge_id.trim() : ''
+  return id !== '' ? id : '(untitled)'
+}
+
+interface SearchHitSummary {
+  rank: number
+  chunk_id: string
+  knowledge_id: string
+  document: string
+  chunk_index: number
+  score: number
+  content: string
+  truncated: boolean
+}
+
 /** Build the configured DSH / MCP admin and ingestion tools. */
 export function createTools(client: WeknoraAdminClient, config: ResolvedConfig): ToolDefinition[] {
   const prefix = config.toolPrefix
@@ -136,6 +167,165 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
     ? ` Restricted to knowledge base(s): ${config.allowedKnowledgeBaseIds.join(', ')}.`
     : ''
   const tools: ToolDefinition[] = []
+
+  if (config.tools.listKnowledgeBases) {
+    const name = `${prefix}_list_knowledge_bases`
+    tools.push({
+      name,
+      description: `List visible WeKnora knowledge bases with IDs, types, chunking settings, and counts.${scopeNote}`,
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {},
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['count', 'knowledge_bases'],
+          properties: {
+            count: { type: 'integer' },
+            knowledge_bases: { type: 'array', items: KB_SUMMARY_SCHEMA },
+          },
+        },
+        render(_args, raw) {
+          const val = raw as { count: number, knowledge_bases: KnowledgeBaseSummary[] }
+          if (val.count === 0) return text('No knowledge base is available to this WeKnora credential.')
+          return text(`${val.count} knowledge base(s):\n${val.knowledge_bases.map(formatKnowledgeBaseSummary).join('\n')}`)
+        },
+      },
+      isConcurrencySafe: () => true,
+      async execute(_args, exec) {
+        const bases = await client.listKnowledgeBases(exec.signal)
+        const allowedSet = config.allowedKnowledgeBaseIds.length > 0
+          ? new Set(config.allowedKnowledgeBaseIds)
+          : undefined
+        const filtered = allowedSet ? bases.filter(kb => allowedSet.has(kb.id)) : bases
+        return {
+          count: filtered.length,
+          knowledge_bases: filtered.map(projectKnowledgeBase),
+        }
+      },
+    })
+  }
+
+  if (config.tools.search) {
+    const name = `${prefix}_search`
+    tools.push({
+      name,
+      description: `Hybrid (vector + keyword) retrieval returning verbatim passages, scores, and chunk/knowledge IDs for recall verification.${scopeNote}`,
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['query'],
+        properties: {
+          query: { type: 'string', description: 'Natural-language query or exact term to search.' },
+          knowledge_base_ids: { ...STRING_ARRAY, description: 'Optional KB IDs to search (defaults to defaultKnowledgeBaseId, allowedKnowledgeBaseIds, or all visible KBs).' },
+          knowledge_ids: { ...STRING_ARRAY, description: 'Optional document IDs to restrict search to.' },
+          max_results: { type: 'integer', description: 'Maximum hits to return (default 8, max 20).' },
+          max_chunk_chars: { type: 'integer', description: 'Maximum characters per passage (default 1200, max 4000).' },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['query', 'knowledge_base_ids', 'count', 'results'],
+          properties: {
+            query: { type: 'string' },
+            knowledge_base_ids: STRING_ARRAY,
+            count: { type: 'integer' },
+            results: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['rank', 'chunk_id', 'knowledge_id', 'document', 'chunk_index', 'score', 'content', 'truncated'],
+                properties: {
+                  rank: { type: 'integer' },
+                  chunk_id: { type: 'string' },
+                  knowledge_id: { type: 'string' },
+                  document: { type: 'string' },
+                  chunk_index: { type: 'integer' },
+                  score: { type: 'number' },
+                  content: { type: 'string' },
+                  truncated: { type: 'boolean' },
+                },
+              },
+            },
+          },
+        },
+        render(_args, raw) {
+          const val = raw as { query: string, knowledge_base_ids: string[], count: number, results: SearchHitSummary[] }
+          const scopeLabel = val.knowledge_base_ids.length > 0
+            ? val.knowledge_base_ids.join(', ')
+            : 'document filter'
+          if (val.count === 0) {
+            return text(`No passages matched "${val.query}" (searched: ${scopeLabel}).`)
+          }
+          const blocks = val.results.map(hit =>
+            `[${hit.rank}] ${hit.document} · score ${hit.score.toFixed(3)} · chunk #${hit.chunk_index} · knowledge_id: ${hit.knowledge_id} · chunk_id: ${hit.chunk_id}\n`
+            + `${hit.content}${hit.truncated ? '\n(passage truncated)' : ''}`,
+          )
+          return text(`${val.count} passage(s) for "${val.query}" (searched: ${scopeLabel}):\n\n${blocks.join('\n\n')}`)
+        },
+      },
+      isConcurrencySafe: () => true,
+      async execute(args, exec) {
+        const query = requiredString(args, 'query', name)
+        const requestedKbIds = [...new Set(optionalStringArray(args, 'knowledge_base_ids', name) ?? [])]
+        for (const kbId of requestedKbIds) {
+          assertKnowledgeBaseAllowed(kbId, config)
+        }
+        const knowledgeIds = [...new Set(optionalStringArray(args, 'knowledge_ids', name) ?? [])]
+        if (knowledgeIds.length > 0 && config.allowedKnowledgeBaseIds.length > 0) {
+          const docs = await Promise.all(knowledgeIds.map(id => client.getDocument(id, exec.signal)))
+          for (const doc of docs) {
+            assertKnowledgeBaseAllowed(doc.knowledge_base_id, config)
+          }
+        }
+
+        let knowledgeBaseIds = requestedKbIds
+        if (knowledgeBaseIds.length === 0 && knowledgeIds.length === 0) {
+          if (config.defaultKnowledgeBaseId !== undefined) {
+            assertKnowledgeBaseAllowed(config.defaultKnowledgeBaseId, config)
+            knowledgeBaseIds = [config.defaultKnowledgeBaseId]
+          } else if (config.allowedKnowledgeBaseIds.length > 0) {
+            knowledgeBaseIds = [...config.allowedKnowledgeBaseIds]
+          } else {
+            const bases = await client.listKnowledgeBases(exec.signal)
+            knowledgeBaseIds = bases.map(kb => kb.id).filter(Boolean)
+            if (knowledgeBaseIds.length === 0) {
+              throw new Error(`${name}: no knowledge base is visible to this API key`)
+            }
+          }
+        }
+
+        const maxResults = optionalPositiveInt(args, 'max_results', 8, 20)
+        const maxChunkChars = optionalPositiveInt(args, 'max_chunk_chars', 1200, 4000)
+        const hits = await client.search({ query, knowledgeBaseIds, knowledgeIds }, exec.signal)
+        const results: SearchHitSummary[] = hits.slice(0, maxResults).map((hit, idx) => {
+          const clipped = clipText(typeof hit.content === 'string' ? hit.content : '', maxChunkChars)
+          return {
+            rank: idx + 1,
+            chunk_id: typeof hit.id === 'string' ? hit.id : '',
+            knowledge_id: typeof hit.knowledge_id === 'string' ? hit.knowledge_id : '',
+            document: searchDocumentLabel(hit),
+            chunk_index: typeof hit.chunk_index === 'number' ? hit.chunk_index : -1,
+            score: typeof hit.score === 'number' && Number.isFinite(hit.score) ? hit.score : 0,
+            content: clipped.text,
+            truncated: clipped.truncated,
+          }
+        })
+        return {
+          query,
+          knowledge_base_ids: knowledgeBaseIds,
+          count: results.length,
+          results,
+        }
+      },
+    })
+  }
 
   if (config.tools.listDocuments) {
     const name = `${prefix}_list_documents`

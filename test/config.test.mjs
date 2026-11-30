@@ -38,7 +38,7 @@ test('missing apiKey fails at load time unless provided by config or env fallbac
   assert.equal(explicitOverridesEnv.apiKey, 'sk-explicit')
 })
 
-test('minimal config resolves to v0.4 defaults: 7 core tools enabled, 13 opt-in tools disabled', () => {
+test('minimal config resolves to v0.5 defaults: 9 core tools enabled, 13 opt-in tools disabled', () => {
   const resolved = resolveConfig({ apiKey: 'sk-test' }, NO_ENV)
   assert.equal(resolved.baseUrl, 'http://localhost:8080/api/v1')
   assert.equal(resolved.apiKey, 'sk-test')
@@ -55,6 +55,8 @@ test('minimal config resolves to v0.4 defaults: 7 core tools enabled, 13 opt-in 
   assert.equal(resolved.toolPrefix, 'weknora_admin')
 
   const defaultOn = [
+    'listKnowledgeBases',
+    'search',
     'listDocuments',
     'getDocument',
     'uploadFile',
@@ -79,7 +81,7 @@ test('minimal config resolves to v0.4 defaults: 7 core tools enabled, 13 opt-in 
     'deleteKnowledgeBase',
   ]
 
-  assert.equal(Object.keys(DEFAULT_TOOL_TOGGLES).length, 20)
+  assert.equal(Object.keys(DEFAULT_TOOL_TOGGLES).length, 22)
   for (const key of defaultOn) {
     assert.equal(resolved.tools[key], true, `${key} should default to true`)
   }
@@ -186,6 +188,8 @@ test('resolves allowedUploadRoots to absolute paths and rejects invalid fields',
       toolPrefix: 'Bad-Prefix',
       maxUploadBytes: 0,
       tools: {
+        listKnowledgeBases: false,
+        search: false,
         listDocuments: false,
         getDocument: false,
         uploadFile: false,

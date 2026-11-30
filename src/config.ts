@@ -5,6 +5,8 @@ import z from '@deepseek-ai/schemastery'
 
 /** Which tools the plugin registers. Omitted entries keep their default. */
 export interface ToolToggles {
+  listKnowledgeBases?: boolean
+  search?: boolean
   listDocuments?: boolean
   getDocument?: boolean
   uploadFile?: boolean
@@ -29,10 +31,12 @@ export interface ToolToggles {
 
 /**
  * Default per-tool registration switches.
- * Only the 7 core ingestion/inspection tools start enabled to keep prompt schema size small
- * (~50% smaller than registering all 14+) and keep destructive/overwrite actions opt-in.
+ * Only the 9 core inspection/ingestion/search tools start enabled to keep prompt schema size small
+ * and keep destructive/overwrite/tag/KB-mutation actions opt-in.
  */
 export const DEFAULT_TOOL_TOGGLES: Readonly<Required<ToolToggles>> = {
+  listKnowledgeBases: true,
+  search: true,
   listDocuments: true,
   getDocument: true,
   uploadFile: true,
@@ -154,6 +158,8 @@ export const Config = z.object({
   pollTimeoutMs: z.number().step(1).min(1).default(DEFAULTS.pollTimeoutMs).description('wait=true 最大等待超时毫秒数'),
   toolPrefix: z.string().pattern(TOOL_PREFIX).default(DEFAULTS.toolPrefix).description('工具名前缀（默认 weknora_admin，避免与只读检索插件冲突）'),
   tools: z.object({
+    listKnowledgeBases: z.boolean().default(DEFAULT_TOOL_TOGGLES.listKnowledgeBases).description('列出当前凭据可见的知识库'),
+    search: z.boolean().default(DEFAULT_TOOL_TOGGLES.search).description('混合检索知识库片段原文与得分（用于验收召回效果）'),
     listDocuments: z.boolean().default(DEFAULT_TOOL_TOGGLES.listDocuments).description('列出知识库文档'),
     getDocument: z.boolean().default(DEFAULT_TOOL_TOGGLES.getDocument).description('查询文档元数据与解析进度（支持 wait 轮询）'),
     uploadFile: z.boolean().default(DEFAULT_TOOL_TOGGLES.uploadFile).description('上传本地文件入库'),
@@ -174,7 +180,7 @@ export const Config = z.object({
     createKnowledgeBase: z.boolean().default(DEFAULT_TOOL_TOGGLES.createKnowledgeBase).description('创建知识库（默认关闭，需 manage_kbs 权限）'),
     updateKnowledgeBase: z.boolean().default(DEFAULT_TOOL_TOGGLES.updateKnowledgeBase).description('更新知识库设置（默认关闭，需 manage_kbs 权限）'),
     deleteKnowledgeBase: z.boolean().default(DEFAULT_TOOL_TOGGLES.deleteKnowledgeBase).description('高危删除：永久删除整个知识库（默认关闭，需精确匹配库名）'),
-  }).collapse().description('各工具启用开关（默认仅启用 7 个核心入库/查看工具）'),
+  }).collapse().description('各工具启用开关（默认启用 9 个核心盘点/检索/入库/查看工具）'),
 })
 
 /** Thrown when a patch row, UI form, or env config configures this plugin in a way it cannot serve. */
@@ -416,6 +422,8 @@ export function resolveConfig(
     pollTimeoutMs: positiveInt(config.pollTimeoutMs, 'pollTimeoutMs', violations) ?? DEFAULTS.pollTimeoutMs,
     toolPrefix,
     tools: {
+      listKnowledgeBases: resolvedToggle('listKnowledgeBases'),
+      search: resolvedToggle('search'),
       listDocuments: resolvedToggle('listDocuments'),
       getDocument: resolvedToggle('getDocument'),
       uploadFile: resolvedToggle('uploadFile'),

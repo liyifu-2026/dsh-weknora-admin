@@ -230,6 +230,25 @@ export interface PatchKnowledgeBaseOptions {
   chunkingConfig?: ChunkingConfigInput | undefined
 }
 
+/** One retrieval hit returned by `POST /knowledge-search`. */
+export interface SearchResultRecord {
+  id?: string
+  content?: string
+  knowledge_id?: string
+  chunk_index?: number
+  knowledge_title?: string
+  knowledge_filename?: string
+  score?: number
+  match_type?: number | string
+  [key: string]: unknown
+}
+
+export interface SearchOptions {
+  query: string
+  knowledgeBaseIds?: string[] | undefined
+  knowledgeIds?: string[] | undefined
+}
+
 export type SetDocumentTagsPayload =
   | { kb_id: string, knowledge_ids: string[], tag_ids: string[] }
   | { kb_id: string, updates: Record<string, string[]> }
@@ -839,6 +858,35 @@ export class WeknoraAdminClient {
       {},
       signal,
     )
+  }
+
+  /** `GET /knowledge-bases` */
+  async listKnowledgeBases(signal: AbortSignal): Promise<KnowledgeBaseRecord[]> {
+    const { envelope } = await this.request<KnowledgeBaseRecord[]>(
+      'GET',
+      '/knowledge-bases',
+      {},
+      signal,
+    )
+    return Array.isArray(envelope.data) ? envelope.data : []
+  }
+
+  /** `POST /knowledge-search` */
+  async search(opts: SearchOptions, signal: AbortSignal): Promise<SearchResultRecord[]> {
+    const payload: Record<string, unknown> = { query: opts.query }
+    if (opts.knowledgeBaseIds && opts.knowledgeBaseIds.length > 0) {
+      payload['knowledge_base_ids'] = opts.knowledgeBaseIds
+    }
+    if (opts.knowledgeIds && opts.knowledgeIds.length > 0) {
+      payload['knowledge_ids'] = opts.knowledgeIds
+    }
+    const { envelope } = await this.request<SearchResultRecord[]>(
+      'POST',
+      '/knowledge-search',
+      { json: payload },
+      signal,
+    )
+    return Array.isArray(envelope.data) ? envelope.data : []
   }
 
   /** `GET /knowledge-bases/:id` */

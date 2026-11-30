@@ -274,3 +274,42 @@ test('API error redacts secret key and surfaces status and reason', async () => 
     ),
   )
 })
+
+test('listKnowledgeBases and search send expected HTTP requests', async () => {
+  const calls = []
+  const client = new WeknoraAdminClient(config, async (url, init) => {
+    const u = new URL(String(url))
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    calls.push({ method: init.method, path: u.pathname, body })
+    if (init.method === 'GET' && u.pathname === '/api/v1/knowledge-bases') {
+      return jsonResponse({
+        success: true,
+        data: [{ id: 'kb-1', name: 'Guide', type: 'document', chunking_config: { chunk_size: 700, chunk_overlap: 120, enable_multimodal: true } }],
+      })
+    }
+    if (init.method === 'POST' && u.pathname === '/api/v1/knowledge-search') {
+      return jsonResponse({
+        success: true,
+        data: [{ id: 'chk-1', knowledge_id: 'doc-1', knowledge_title: 'Guide.md', chunk_index: 0, score: 0.91, content: 'hit content' }],
+      })
+    }
+    throw new Error(`Unexpected: ${init.method} ${u.pathname}`)
+  })
+
+  const bases = await client.listKnowledgeBases(AbortSignal.timeout(1000))
+  assert.equal(bases.length, 1)
+  assert.equal(bases[0]?.id, 'kb-1')
+
+  const hits = await client.search({
+    query: 'ANC 调试',
+    knowledgeBaseIds: ['kb-1'],
+    knowledgeIds: ['doc-1'],
+  }, AbortSignal.timeout(1000))
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0]?.score, 0.91)
+  assert.deepEqual(calls[1].body, {
+    query: 'ANC 调试',
+    knowledge_base_ids: ['kb-1'],
+    knowledge_ids: ['doc-1'],
+  })
+})

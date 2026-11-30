@@ -51,7 +51,7 @@ test('MCP server handles initialize, ping, tools/list, tools/call, errors, and c
   }))
   assert.equal(initRes.result.protocolVersion, '2025-03-26')
   assert.equal(initRes.result.serverInfo.name, 'dsh-weknora-admin')
-  assert.equal(initRes.result.serverInfo.version, '0.4.0')
+  assert.equal(initRes.result.serverInfo.version, '0.5.0')
 
   const notif = await server.handleLine(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }))
   assert.equal(notif, undefined)
@@ -60,8 +60,8 @@ test('MCP server handles initialize, ping, tools/list, tools/call, errors, and c
   assert.deepEqual(pingRes.result, {})
 
   const listRes = await server.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }))
-  // 7 defaults + listTags explicitly enabled
-  assert.equal(listRes.result.tools.length, 8)
+  // 9 defaults + listTags explicitly enabled
+  assert.equal(listRes.result.tools.length, 10)
   const listTagsDesc = listRes.result.tools.find(t => t.name === 'weknora_admin_list_tags')
   assert.equal(listTagsDesc.annotations.readOnlyHint, true)
 
@@ -142,7 +142,7 @@ test('serveStdio handles fragmented NDJSON chunks across PassThrough streams', a
   assert.equal(lines.length, 2)
   assert.equal(lines[0].id, 1)
   assert.equal(lines[1].id, 2)
-  assert.equal(lines[1].result.tools.length, 7)
+  assert.equal(lines[1].result.tools.length, 9)
 })
 
 test('dist/mcp-bin.js serves stdio NDJSON over real child process and exits 0 on EOF', async () => {
@@ -182,7 +182,7 @@ test('dist/mcp-bin.js serves stdio NDJSON over real child process and exits 0 on
   const replies = stdout.trim().split('\n').map(line => JSON.parse(line))
   assert.equal(replies.length, 3)
   assert.equal(replies[0].result.protocolVersion, '2025-06-18')
-  // 7 default + 3 destructive enabled via WEKNORA_ADMIN_ENABLE_DESTRUCTIVE=true
-  assert.equal(replies[1].result.tools.length, 10)
+  // 9 default + 3 destructive enabled via WEKNORA_ADMIN_ENABLE_DESTRUCTIVE=true
+  assert.equal(replies[1].result.tools.length, 12)
   assert.deepEqual(replies[2].result, {})
 })

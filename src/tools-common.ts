@@ -38,6 +38,8 @@ export interface KnowledgeBaseSummary {
   summary_model_id: string
   chunk_size: number
   chunk_overlap: number
+  enable_multimodal: boolean
+  separators: string[]
   knowledge_count: number
   chunk_count: number
 }
@@ -115,6 +117,8 @@ export const KB_SUMMARY_SCHEMA: JsonSchemaNode = {
     'summary_model_id',
     'chunk_size',
     'chunk_overlap',
+    'enable_multimodal',
+    'separators',
     'knowledge_count',
     'chunk_count',
   ],
@@ -127,6 +131,8 @@ export const KB_SUMMARY_SCHEMA: JsonSchemaNode = {
     summary_model_id: { type: 'string' },
     chunk_size: { type: 'integer' },
     chunk_overlap: { type: 'integer' },
+    enable_multimodal: { type: 'boolean' },
+    separators: STRING_ARRAY,
     knowledge_count: { type: 'integer' },
     chunk_count: { type: 'integer' },
   },
@@ -238,6 +244,13 @@ export function projectChunk(chunk: ChunkRecord, fallbackKbId = ''): ChunkSummar
 }
 
 export function projectKnowledgeBase(kb: KnowledgeBaseRecord): KnowledgeBaseSummary {
+  const vlmConfig = kb['vlm_config']
+  const vlmEnabled = typeof vlmConfig === 'object'
+    && vlmConfig !== null
+    && (vlmConfig as { enabled?: unknown }).enabled === true
+  const separators = Array.isArray(kb.chunking_config?.separators)
+    ? kb.chunking_config.separators.filter((s): s is string => typeof s === 'string')
+    : []
   return {
     knowledge_base_id: kb.id,
     name: kb.name,
@@ -247,6 +260,8 @@ export function projectKnowledgeBase(kb: KnowledgeBaseRecord): KnowledgeBaseSumm
     summary_model_id: kb.summary_model_id ?? '',
     chunk_size: typeof kb.chunking_config?.chunk_size === 'number' ? kb.chunking_config.chunk_size : 0,
     chunk_overlap: typeof kb.chunking_config?.chunk_overlap === 'number' ? kb.chunking_config.chunk_overlap : 0,
+    enable_multimodal: kb.chunking_config?.enable_multimodal === true || vlmEnabled,
+    separators,
     knowledge_count: typeof kb.knowledge_count === 'number' ? kb.knowledge_count : 0,
     chunk_count: typeof kb.chunk_count === 'number' ? kb.chunk_count : 0,
   }
@@ -266,5 +281,15 @@ export function formatChunkLine(chunk: ChunkSummary): string {
 }
 
 export function formatKnowledgeBaseSummary(kb: KnowledgeBaseSummary): string {
-  return `${kb.name} (id: ${kb.knowledge_base_id}, type: ${kb.type}, docs: ${kb.knowledge_count}, chunks: ${kb.chunk_count})`
+  const lines = [
+    `${kb.name} (id: ${kb.knowledge_base_id}, type: ${kb.type}, docs: ${kb.knowledge_count}, chunks: ${kb.chunk_count})`,
+    `  chunk_size=${kb.chunk_size || 'default'}, chunk_overlap=${kb.chunk_overlap}, multimodal=${kb.enable_multimodal}`,
+  ]
+  const models: string[] = []
+  if (kb.embedding_model_id !== '') models.push(`embedding_model=${kb.embedding_model_id}`)
+  if (kb.summary_model_id !== '') models.push(`summary_model=${kb.summary_model_id}`)
+  if (models.length > 0) lines.push(`  ${models.join(', ')}`)
+  if (kb.separators.length > 0) lines.push(`  separators=${JSON.stringify(kb.separators)}`)
+  if (kb.description !== '') lines.push(`  description: ${kb.description}`)
+  return lines.join('\n')
 }

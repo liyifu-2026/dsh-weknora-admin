@@ -25,7 +25,9 @@ async function invoke(tool, args, execExtra = {}) {
   return { value, text: blocks.map(b => b.text).join('\n') }
 }
 
-const ALL_20_TOOLS = {
+const ALL_22_TOOLS = {
+  listKnowledgeBases: true,
+  search: true,
   listDocuments: true,
   getDocument: true,
   uploadFile: true,
@@ -48,12 +50,14 @@ const ALL_20_TOOLS = {
   deleteKnowledgeBase: true,
 }
 
-test('default config registers 7 core tools; full opt-in registers all 20 within DSH schema subset', () => {
+test('default config registers 9 core tools; full opt-in registers all 22 within DSH schema subset', () => {
   const defaultCfg = resolveConfig({ apiKey: 'sk-test' }, NO_ENV)
   const defaultTools = createTools(new WeknoraAdminClient(defaultCfg), defaultCfg)
   assert.deepEqual(
     defaultTools.map(t => t.name),
     [
+      'weknora_admin_list_knowledge_bases',
+      'weknora_admin_search',
       'weknora_admin_list_documents',
       'weknora_admin_get_document',
       'weknora_admin_upload_file',
@@ -64,9 +68,9 @@ test('default config registers 7 core tools; full opt-in registers all 20 within
     ],
   )
 
-  const fullCfg = resolveConfig({ apiKey: 'sk-test', tools: ALL_20_TOOLS }, NO_ENV)
+  const fullCfg = resolveConfig({ apiKey: 'sk-test', tools: ALL_22_TOOLS }, NO_ENV)
   const allTools = createTools(new WeknoraAdminClient(fullCfg), fullCfg)
-  assert.equal(allTools.length, 20)
+  assert.equal(allTools.length, 22)
   for (const tool of allTools) {
     assertSupportedSchema(tool.parameters, `${tool.name}.parameters`)
     assertSupportedSchema(tool.output.schema, `${tool.name}.output`)
@@ -74,10 +78,12 @@ test('default config registers 7 core tools; full opt-in registers all 20 within
 })
 
 test('read/write concurrency safety and MCP tool annotations match tool semantics (including reparse)', () => {
-  const cfg = resolveConfig({ apiKey: 'sk-test', tools: ALL_20_TOOLS }, NO_ENV)
+  const cfg = resolveConfig({ apiKey: 'sk-test', tools: ALL_22_TOOLS }, NO_ENV)
   const tools = new Map(createTools(new WeknoraAdminClient(cfg), cfg).map(t => [t.name, t]))
 
   for (const readName of [
+    'weknora_admin_list_knowledge_bases',
+    'weknora_admin_search',
     'weknora_admin_list_documents',
     'weknora_admin_get_document',
     'weknora_admin_list_tags',
@@ -274,7 +280,7 @@ test('save_markdown overwrite and reparse_document enforce confirm: true while c
   assert.equal(reparsed.value.action, 'reparse_document')
 })
 
-test('all 20 tools validate outputs, enforce allow-lists, confirm flags, and KB delete confirm_name', async () => {
+test('all 22 tools validate outputs, enforce allow-lists, confirm flags, and KB delete confirm_name', async () => {
   const root = await mkdtemp(join(tmpdir(), 'weknora-tools-upload-'))
   try {
     const filePath = join(root, 'spec.md')
@@ -287,7 +293,7 @@ test('all 20 tools validate outputs, enforce allow-lists, confirm flags, and KB 
       allowedUploadRoots: [root],
       pollIntervalMs: 5,
       pollTimeoutMs: 50,
-      tools: ALL_20_TOOLS,
+      tools: ALL_22_TOOLS,
     }, NO_ENV)
     const client = new WeknoraAdminClient(cfg, async (url, init) => {
       const reqUrl = new URL(String(url))
@@ -452,6 +458,8 @@ test('apply registers tools into ctx.tools and honours toolPrefix and toggles', 
     apiKey: 'sk-test',
     toolPrefix: 'kb_write',
     tools: {
+      listKnowledgeBases: false,
+      search: false,
       listDocuments: false,
       getDocument: false,
       uploadFile: true,
@@ -462,4 +470,137 @@ test('apply registers tools into ctx.tools and honours toolPrefix and toggles', 
     },
   })
   assert.deepEqual(registered, ['kb_write_upload_file'])
+})
+
+test('list_knowledge_bases, get_knowledge_base, and search render settings, obey allow-list, and truncate hits', async () => {
+  const searchBodies = []
+  const cfg = resolveConfig({
+    apiKey: 'sk-test',
+    allowedKnowledgeBaseIds: ['kb-1'],
+    tools: { getKnowledgeBase: true },
+  }, NO_ENV)
+
+  const client = new WeknoraAdminClient(cfg, async (url, init) => {
+    const reqUrl = new URL(String(url))
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    if (reqUrl.pathname === '/api/v1/knowledge-bases' && init.method === 'GET') {
+      return jsonResponse({
+        success: true,
+        data: [
+          {
+            id: 'kb-1',
+            name: 'Allowed KB',
+            type: 'document',
+            description: 'Primary docs',
+            embedding_model_id: 'emb-bge-m3',
+            summary_model_id: 'sum-qwen',
+            chunking_config: {
+              chunk_size: 700,
+              chunk_overlap: 120,
+              enable_multimodal: true,
+              separators: ['\n## ', '\n\n'],
+            },
+            knowledge_count: 12,
+            chunk_count: 88,
+          },
+          {
+            id: 'kb-2',
+            name: 'Hidden KB',
+            type: 'faq',
+          },
+        ],
+      })
+    }
+    if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-1' && init.method === 'GET') {
+      return jsonResponse({
+        success: true,
+        data: {
+          id: 'kb-1',
+          name: 'Allowed KB',
+          type: 'document',
+          description: 'Primary docs',
+          embedding_model_id: 'emb-bge-m3',
+          summary_model_id: 'sum-qwen',
+          chunking_config: {
+            chunk_size: 700,
+            chunk_overlap: 120,
+            enable_multimodal: true,
+            separators: ['\n## '],
+          },
+          knowledge_count: 12,
+          chunk_count: 88,
+        },
+      })
+    }
+    if (reqUrl.pathname === '/api/v1/knowledge-search' && init.method === 'POST') {
+      searchBodies.push(body)
+      return jsonResponse({
+        success: true,
+        data: [
+          {
+            id: 'chk-1',
+            knowledge_id: 'doc-1',
+            knowledge_title: 'ANC Manual',
+            chunk_index: 2,
+            score: 0.875,
+            content: 'A'.repeat(50),
+          },
+        ],
+      })
+    }
+    throw new Error(`Unhandled route: ${init.method} ${reqUrl.pathname}`)
+  })
+
+  const tools = new Map(createTools(client, cfg).map(t => [t.name, t]))
+
+  const listed = await invoke(tools.get('weknora_admin_list_knowledge_bases'), {})
+  assert.equal(listed.value.count, 1)
+  assert.equal(listed.value.knowledge_bases[0]?.knowledge_base_id, 'kb-1')
+  assert.equal(listed.value.knowledge_bases[0]?.enable_multimodal, true)
+  assert.match(listed.text, /chunk_size=700, chunk_overlap=120, multimodal=true/)
+  assert.match(listed.text, /embedding_model=emb-bge-m3/)
+  assert.match(listed.text, /description: Primary docs/)
+
+  const inspected = await invoke(tools.get('weknora_admin_get_knowledge_base'), {})
+  assert.equal(inspected.value.knowledge_base.chunk_size, 700)
+  assert.equal(inspected.value.knowledge_base.enable_multimodal, true)
+  assert.match(inspected.text, /summary_model=sum-qwen/)
+
+  const searched = await invoke(tools.get('weknora_admin_search'), {
+    query: 'ANC calibration',
+    max_chunk_chars: 20,
+  })
+  assert.deepEqual(searchBodies[0]?.knowledge_base_ids, ['kb-1'])
+  assert.equal(searched.value.count, 1)
+  assert.equal(searched.value.results[0]?.truncated, true)
+  assert.match(searched.text, /\(passage truncated\)/)
+
+  await assert.rejects(
+    tools.get('weknora_admin_search').execute(
+      { query: 'ANC', knowledge_base_ids: ['kb-2'] },
+      { signal: AbortSignal.timeout(1000) },
+    ),
+    /not in allowedKnowledgeBaseIds/,
+  )
+
+  // When neither defaultKnowledgeBaseId nor allow-list is set, search falls back to listKnowledgeBases.
+  const openCfg = resolveConfig({ apiKey: 'sk-test' }, NO_ENV)
+  const openBodies = []
+  const openClient = new WeknoraAdminClient(openCfg, async (url, init) => {
+    const reqUrl = new URL(String(url))
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    if (reqUrl.pathname === '/api/v1/knowledge-bases' && init.method === 'GET') {
+      return jsonResponse({ success: true, data: [{ id: 'kb-a', name: 'A' }, { id: 'kb-b', name: 'B' }] })
+    }
+    if (reqUrl.pathname === '/api/v1/knowledge-search' && init.method === 'POST') {
+      openBodies.push(body)
+      return jsonResponse({ success: true, data: [] })
+    }
+    throw new Error(`Unhandled route: ${init.method} ${reqUrl.pathname}`)
+  })
+  const openTools = new Map(createTools(openClient, openCfg).map(t => [t.name, t]))
+  const emptySearch = await invoke(openTools.get('weknora_admin_search'), { query: 'nothing' })
+  assert.deepEqual(openBodies[0]?.knowledge_base_ids, ['kb-a', 'kb-b'])
+  assert.equal(emptySearch.value.count, 0)
+  assert.match(emptySearch.text, /No passages matched/)
 })
