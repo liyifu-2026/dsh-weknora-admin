@@ -1,0 +1,720 @@
+/** Model-facing write/admin tools contributed to `ctx.tools` and MCP `tools/list`. */
+
+import path from 'node:path'
+import type { KnowledgeRecord, WeknoraAdminClient } from './client.ts'
+import type { ResolvedConfig } from './config.ts'
+import { assertKnowledgeBaseAllowed, resolveKnowledgeBaseId, resolveSafeUploadPath } from './guards.ts'
+import type { JsonSchemaNode, ToolDefinition } from './harness.ts'
+import {
+  DOCUMENT_SUMMARY_SCHEMA,
+  STRING_ARRAY,
+  argRecord,
+  formatDocumentLine,
+  optionalBoolean,
+  optionalPositiveInt,
+  optionalString,
+  optionalStringArray,
+  optionalStringMap,
+  projectDocument,
+  requiredString,
+  text,
+  type DocumentSummary,
+} from './tools-common.ts'
+import { createExtraTools } from './tools-extra.ts'
+
+export interface ToolAnnotations {
+  readOnlyHint: boolean
+  destructiveHint: boolean
+  idempotentHint: boolean
+  openWorldHint: boolean
+}
+
+interface TagSummary {
+  id: string
+  seq_id: number
+  name: string
+  color: string
+  knowledge_count: number
+}
+
+const INGESTION_OUTPUT_SCHEMA: JsonSchemaNode = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['action', 'duplicate', 'timed_out', 'message', 'document'],
+  properties: {
+    action: { type: 'string' },
+    duplicate: { type: 'boolean' },
+    timed_out: { type: 'boolean' },
+    message: { type: 'string' },
+    document: DOCUMENT_SUMMARY_SCHEMA,
+  },
+}
+
+const READ_ONLY_SUFFIXES = new Set([
+  'list_documents',
+  'get_document',
+  'list_tags',
+  'list_chunks',
+  'get_chunk',
+  'get_knowledge_base',
+])
+
+const DESTRUCTIVE_SUFFIXES = new Set([
+  'delete_document',
+  'delete_chunk',
+  'delete_tag',
+  'delete_knowledge_base',
+])
+
+const IDEMPOTENT_WRITE_SUFFIXES = new Set([
+  'set_document_tags',
+  'update_tag',
+  'update_chunk',
+  'update_knowledge_base',
+])
+
+/** Return MCP tool behavioral annotations for a registered tool name. */
+export function getToolAnnotations(toolName: string, toolPrefix: string): ToolAnnotations {
+  const prefix = `${toolPrefix}_`
+  const suffix = toolName.startsWith(prefix) ? toolName.slice(prefix.length) : toolName
+  if (READ_ONLY_SUFFIXES.has(suffix)) {
+    return { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }
+  }
+  if (DESTRUCTIVE_SUFFIXES.has(suffix)) {
+    return { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true }
+  }
+  return {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: IDEMPOTENT_WRITE_SUFFIXES.has(suffix),
+    openWorldHint: true,
+  }
+}
+
+async function resolveAfterIngestion(
+  client: WeknoraAdminClient,
+  doc: KnowledgeRecord,
+  wait: boolean,
+  duplicate: boolean,
+  timeoutMsArg: number | undefined,
+  signal: AbortSignal,
+): Promise<{ document: DocumentSummary, timedOut: boolean }> {
+  if (!wait || duplicate) {
+    return { document: projectDocument(doc), timedOut: false }
+  }
+  const polled = await client.waitForDocument(doc.id, { timeoutMs: timeoutMsArg }, signal)
+  return { document: projectDocument(polled.document), timedOut: polled.timedOut }
+}
+
+function renderIngestionOutcome(value: {
+  action: string
+  duplicate: boolean
+  timed_out: boolean
+  message: string
+  document: DocumentSummary
+}): string {
+  const statusNote = value.duplicate
+    ? 'duplicate (existing document returned)'
+    : value.timed_out
+      ? `still processing after wait timeout (current status: ${value.document.parse_status})`
+      : `parse_status: ${value.document.parse_status || 'unknown'}`
+  const header = `${value.action}: ${statusNote}${value.message ? ` — ${value.message}` : ''}`
+  return `${header}\n${formatDocumentLine(value.document)}`
+}
+
+/** Build the configured DSH / MCP admin and ingestion tools. */
+export function createTools(client: WeknoraAdminClient, config: ResolvedConfig): ToolDefinition[] {
+  const prefix = config.toolPrefix
+  const scopeNote = config.allowedKnowledgeBaseIds.length > 0
+    ? ` Restricted to knowledge base(s): ${config.allowedKnowledgeBaseIds.join(', ')}.`
+    : ''
+  const tools: ToolDefinition[] = []
+
+  if (config.tools.listDocuments) {
+    const name = `${prefix}_list_documents`
+    tools.push({
+      name,
+      description: `List documents in a WeKnora knowledge base with optional filters (parse_status, tag_ids, keyword, file_type, folder_path).${scopeNote}`,
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          knowledge_base_id: { type: 'string', description: 'Target knowledge base ID (uses default if omitted).' },
+          parse_status: {
+            type: 'string',
+            enum: ['pending', 'processing', 'finalizing', 'completed', 'failed', 'cancelled', 'deleting'],
+            description: 'Filter by parse status (e.g. "failed" to find broken documents).',
+          },
+          tag_ids: { ...STRING_ARRAY, description: 'Filter by tag IDs (OR semantics).' },
+          keyword: { type: 'string', description: 'Substring match on title or file_name.' },
+          file_type: { type: 'string', description: 'Filter by file type (e.g. pdf, md, manual, url).' },
+          folder_path: { type: 'string', description: 'Filter by relative folder path ("" for root).' },
+          folder_recursive: { type: 'boolean', description: 'Include nested subfolders when folder_path is set.' },
+          page: { type: 'integer', description: '1-based page number (default 1).' },
+          page_size: { type: 'integer', description: 'Results per page (default 20, max 50).' },
+          sort_by: { type: 'string', enum: ['created_at', 'updated_at', 'file_name'] },
+          sort_order: { type: 'string', enum: ['asc', 'desc'] },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['knowledge_base_id', 'total', 'page', 'page_size', 'documents'],
+          properties: {
+            knowledge_base_id: { type: 'string' },
+            total: { type: 'integer' },
+            page: { type: 'integer' },
+            page_size: { type: 'integer' },
+            documents: { type: 'array', items: DOCUMENT_SUMMARY_SCHEMA },
+          },
+        },
+        render(_args, raw) {
+          const val = raw as { knowledge_base_id: string, total: number, page: number, documents: DocumentSummary[] }
+          if (val.documents.length === 0) {
+            return text(`No documents matched in ${val.knowledge_base_id} (total: ${val.total}).`)
+          }
+          const lines = val.documents.map(formatDocumentLine)
+          return text(`Documents in ${val.knowledge_base_id} (page ${val.page}, total ${val.total}):\n${lines.join('\n')}`)
+        },
+      },
+      isConcurrencySafe: () => true,
+      async execute(args, exec) {
+        const kbId = resolveKnowledgeBaseId(optionalString(args, 'knowledge_base_id'), config, name)
+        const rec = argRecord(args)
+        const folderPath = typeof rec['folder_path'] === 'string' ? rec['folder_path'] : undefined
+        const sortByRaw = optionalString(args, 'sort_by')
+        const sortOrderRaw = optionalString(args, 'sort_order')
+        const page = await client.listDocuments(kbId, {
+          page: optionalPositiveInt(args, 'page', 1, 10_000),
+          pageSize: optionalPositiveInt(args, 'page_size', 20, 50),
+          parseStatus: optionalString(args, 'parse_status'),
+          tagIds: optionalStringArray(args, 'tag_ids', name),
+          keyword: optionalString(args, 'keyword'),
+          fileType: optionalString(args, 'file_type'),
+          folderPath,
+          folderRecursive: optionalBoolean(args, 'folder_recursive'),
+          sortBy: sortByRaw === 'created_at' || sortByRaw === 'updated_at' || sortByRaw === 'file_name' ? sortByRaw : undefined,
+          sortOrder: sortOrderRaw === 'asc' || sortOrderRaw === 'desc' ? sortOrderRaw : undefined,
+        }, exec.signal)
+        return {
+          knowledge_base_id: kbId,
+          total: page.total,
+          page: page.page,
+          page_size: page.pageSize,
+          documents: page.items.map(projectDocument),
+        }
+      },
+    })
+  }
+
+  if (config.tools.getDocument) {
+    const name = `${prefix}_get_document`
+    tools.push({
+      name,
+      description: `Get metadata and parse_status for a WeKnora document. Set wait=true to poll until parsing reaches a terminal state.${scopeNote}`,
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['knowledge_id'],
+        properties: {
+          knowledge_id: { type: 'string', description: 'Document ID.' },
+          wait: { type: 'boolean', description: 'Poll until parsing finishes (completed/failed/cancelled).' },
+          wait_timeout_ms: { type: 'integer', description: 'Optional max wait time in milliseconds.' },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['timed_out', 'document'],
+          properties: {
+            timed_out: { type: 'boolean' },
+            document: DOCUMENT_SUMMARY_SCHEMA,
+          },
+        },
+        render(_args, raw) {
+          const val = raw as { timed_out: boolean, document: DocumentSummary }
+          const note = val.timed_out ? ' (wait timed out; still processing)' : ''
+          return text(`Document status${note}:\n${formatDocumentLine(val.document)}`)
+        },
+      },
+      isConcurrencySafe: () => true,
+      async execute(args, exec) {
+        const knowledgeId = requiredString(args, 'knowledge_id', name)
+        const doc = await client.getDocument(knowledgeId, exec.signal)
+        assertKnowledgeBaseAllowed(doc.knowledge_base_id, config)
+        if (!optionalBoolean(args, 'wait')) {
+          return { timed_out: false, document: projectDocument(doc) }
+        }
+        const waitMs = typeof argRecord(args)['wait_timeout_ms'] === 'number'
+          ? optionalPositiveInt(args, 'wait_timeout_ms', config.pollTimeoutMs, 600_000)
+          : undefined
+        const polled = await client.waitForDocument(knowledgeId, { timeoutMs: waitMs }, exec.signal)
+        return { timed_out: polled.timedOut, document: projectDocument(polled.document) }
+      },
+    })
+  }
+
+  if (config.tools.uploadFile) {
+    const name = `${prefix}_upload_file`
+    tools.push({
+      name,
+      description: `Upload a local file (within allowedUploadRoots) into a WeKnora knowledge base.${scopeNote}`,
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['file_path'],
+        properties: {
+          knowledge_base_id: { type: 'string', description: 'Target knowledge base ID (uses default if omitted).' },
+          file_path: { type: 'string', description: 'Path to the local file to upload.' },
+          file_name: { type: 'string', description: 'Optional custom display/relative path filename (e.g. "docs/guide.md").' },
+          tag_ids: { ...STRING_ARRAY, description: 'Tag IDs to attach on upload.' },
+          enable_multimodel: { type: 'boolean', description: 'Enable multimodal parsing (OCR/captioning).' },
+          metadata: { type: 'object', description: 'Optional string key/value metadata attached to the document.' },
+          wait: { type: 'boolean', description: 'Wait for parsing to reach a terminal status.' },
+        },
+      },
+      output: {
+        schema: INGESTION_OUTPUT_SCHEMA,
+        render(_args, raw) {
+          return text(renderIngestionOutcome(raw as Parameters<typeof renderIngestionOutcome>[0]))
+        },
+      },
+      timeoutMs: Math.max(config.uploadTimeoutMs, config.pollTimeoutMs) + 10_000,
+      isConcurrencySafe: () => false,
+      async execute(args, exec) {
+        const kbId = resolveKnowledgeBaseId(optionalString(args, 'knowledge_base_id'), config, name)
+        const filePath = requiredString(args, 'file_path', name)
+        const { resolvedPath } = await resolveSafeUploadPath(filePath, config)
+        const res = await client.uploadFile(kbId, {
+          filePath: resolvedPath,
+          fileName: optionalString(args, 'file_name') ?? path.basename(resolvedPath),
+          tagIds: optionalStringArray(args, 'tag_ids', name),
+          enableMultimodel: optionalBoolean(args, 'enable_multimodel'),
+          metadata: optionalStringMap(args, 'metadata', name),
+        }, exec.signal)
+        const wait = optionalBoolean(args, 'wait') ?? false
+        const finalState = await resolveAfterIngestion(client, res.document, wait, res.duplicate, undefined, exec.signal)
+        return {
+          action: 'upload_file',
+          duplicate: res.duplicate,
+          timed_out: finalState.timedOut,
+          message: res.message ?? '',
+          document: finalState.document,
+        }
+      },
+    })
+  }
+
+  if (config.tools.importUrl) {
+    const name = `${prefix}_import_url`
+    tools.push({
+      name,
+      description: `Import a public web page or downloadable file URL into a WeKnora knowledge base.${scopeNote}`,
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['url'],
+        properties: {
+          knowledge_base_id: { type: 'string', description: 'Target knowledge base ID (uses default if omitted).' },
+          url: { type: 'string', description: 'Public http/https URL to ingest.' },
+          title: { type: 'string', description: 'Optional title override.' },
+          file_name: { type: 'string', description: 'Optional file name hint (triggers file download mode when given).' },
+          file_type: { type: 'string', description: 'Optional file extension hint (e.g. pdf, md).' },
+          tag_ids: { ...STRING_ARRAY, description: 'Tag IDs to attach.' },
+          enable_multimodel: { type: 'boolean', description: 'Enable multimodal parsing.' },
+          wait: { type: 'boolean', description: 'Wait for parsing to reach a terminal status.' },
+        },
+      },
+      output: {
+        schema: INGESTION_OUTPUT_SCHEMA,
+        render(_args, raw) {
+          return text(renderIngestionOutcome(raw as Parameters<typeof renderIngestionOutcome>[0]))
+        },
+      },
+      timeoutMs: Math.max(config.uploadTimeoutMs, config.pollTimeoutMs) + 10_000,
+      isConcurrencySafe: () => false,
+      async execute(args, exec) {
+        const kbId = resolveKnowledgeBaseId(optionalString(args, 'knowledge_base_id'), config, name)
+        const rawUrl = requiredString(args, 'url', name)
+        let parsed: URL
+        try {
+          parsed = new URL(rawUrl)
+        } catch {
+          throw new Error(`${name}: "url" must be a valid absolute URL`)
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          throw new Error(`${name}: "url" must use http or https`)
+        }
+        const res = await client.importUrl(kbId, {
+          url: parsed.toString(),
+          title: optionalString(args, 'title'),
+          fileName: optionalString(args, 'file_name'),
+          fileType: optionalString(args, 'file_type'),
+          tagIds: optionalStringArray(args, 'tag_ids', name),
+          enableMultimodel: optionalBoolean(args, 'enable_multimodel'),
+        }, exec.signal)
+        const wait = optionalBoolean(args, 'wait') ?? false
+        const finalState = await resolveAfterIngestion(client, res.document, wait, res.duplicate, undefined, exec.signal)
+        return {
+          action: 'import_url',
+          duplicate: res.duplicate,
+          timed_out: finalState.timedOut,
+          message: res.message ?? '',
+          document: finalState.document,
+        }
+      },
+    })
+  }
+
+  if (config.tools.saveMarkdown) {
+    const name = `${prefix}_save_markdown`
+    tools.push({
+      name,
+      description: `Create a new manual Markdown document or replace an existing manual document (pass knowledge_id to update). Defaults status to "publish" so it is indexed.${scopeNote}`,
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['content'],
+        properties: {
+          knowledge_base_id: { type: 'string', description: 'Target KB ID when creating a new document.' },
+          knowledge_id: { type: 'string', description: 'Existing manual document ID to replace in full (omit to create).' },
+          title: { type: 'string', description: 'Document title.' },
+          content: { type: 'string', description: 'Complete Markdown body (not a diff when updating).' },
+          status: { type: 'string', enum: ['publish', 'draft'], description: '"publish" indexes the document (default); "draft" keeps it unindexed.' },
+          tag_ids: { ...STRING_ARRAY, description: 'Tag IDs to set on the document.' },
+          wait: { type: 'boolean', description: 'Wait for parsing/indexing to complete.' },
+        },
+      },
+      output: {
+        schema: INGESTION_OUTPUT_SCHEMA,
+        render(_args, raw) {
+          return text(renderIngestionOutcome(raw as Parameters<typeof renderIngestionOutcome>[0]))
+        },
+      },
+      timeoutMs: config.pollTimeoutMs + 10_000,
+      isConcurrencySafe: () => false,
+      async execute(args, exec) {
+        const content = requiredString(args, 'content', name)
+        const knowledgeId = optionalString(args, 'knowledge_id')
+        const statusRaw = optionalString(args, 'status')
+        const status: 'draft' | 'publish' = statusRaw === 'draft' ? 'draft' : 'publish'
+        const title = optionalString(args, 'title')
+        const tagIds = optionalStringArray(args, 'tag_ids', name)
+        const wait = optionalBoolean(args, 'wait') ?? false
+
+        let doc: KnowledgeRecord
+        if (knowledgeId !== undefined) {
+          const existing = await client.getDocument(knowledgeId, exec.signal)
+          assertKnowledgeBaseAllowed(existing.knowledge_base_id, config)
+          doc = await client.updateManualDocument(knowledgeId, { title, content, status, tagIds }, exec.signal)
+        } else {
+          const kbId = resolveKnowledgeBaseId(optionalString(args, 'knowledge_base_id'), config, name)
+          doc = await client.createManualDocument(kbId, { title, content, status, tagIds }, exec.signal)
+        }
+        const finalState = await resolveAfterIngestion(
+          client,
+          doc,
+          wait && status === 'publish',
+          false,
+          undefined,
+          exec.signal,
+        )
+        return {
+          action: knowledgeId !== undefined ? 'update_markdown' : 'create_markdown',
+          duplicate: false,
+          timed_out: finalState.timedOut,
+          message: '',
+          document: finalState.document,
+        }
+      },
+    })
+  }
+
+  if (config.tools.reparseDocument) {
+    const name = `${prefix}_reparse_document`
+    tools.push({
+      name,
+      description: `Re-enqueue parsing and indexing for an existing document (useful after parse failures).${scopeNote}`,
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['knowledge_id'],
+        properties: {
+          knowledge_id: { type: 'string', description: 'Document ID to reparse.' },
+          wait: { type: 'boolean', description: 'Wait for reparsing to reach a terminal status.' },
+        },
+      },
+      output: {
+        schema: INGESTION_OUTPUT_SCHEMA,
+        render(_args, raw) {
+          return text(renderIngestionOutcome(raw as Parameters<typeof renderIngestionOutcome>[0]))
+        },
+      },
+      timeoutMs: config.pollTimeoutMs + 10_000,
+      isConcurrencySafe: () => false,
+      async execute(args, exec) {
+        const knowledgeId = requiredString(args, 'knowledge_id', name)
+        const existing = await client.getDocument(knowledgeId, exec.signal)
+        assertKnowledgeBaseAllowed(existing.knowledge_base_id, config)
+        const doc = await client.reparseDocument(knowledgeId, exec.signal)
+        const wait = optionalBoolean(args, 'wait') ?? false
+        const finalState = await resolveAfterIngestion(client, doc, wait, false, undefined, exec.signal)
+        return {
+          action: 'reparse_document',
+          duplicate: false,
+          timed_out: finalState.timedOut,
+          message: '',
+          document: finalState.document,
+        }
+      },
+    })
+  }
+
+  if (config.tools.listTags) {
+    const name = `${prefix}_list_tags`
+    tools.push({
+      name,
+      description: `List tags in a WeKnora knowledge base along with document usage counts.${scopeNote}`,
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          knowledge_base_id: { type: 'string', description: 'Target knowledge base ID (uses default if omitted).' },
+          keyword: { type: 'string', description: 'Filter tags by name.' },
+          page: { type: 'integer', description: '1-based page number.' },
+          page_size: { type: 'integer', description: 'Tags per page (default 50, max 50).' },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['knowledge_base_id', 'total', 'tags'],
+          properties: {
+            knowledge_base_id: { type: 'string' },
+            total: { type: 'integer' },
+            tags: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['id', 'seq_id', 'name', 'color', 'knowledge_count'],
+                properties: {
+                  id: { type: 'string' },
+                  seq_id: { type: 'integer' },
+                  name: { type: 'string' },
+                  color: { type: 'string' },
+                  knowledge_count: { type: 'integer' },
+                },
+              },
+            },
+          },
+        },
+        render(_args, raw) {
+          const val = raw as { knowledge_base_id: string, total: number, tags: TagSummary[] }
+          if (val.tags.length === 0) return text(`No tags found in ${val.knowledge_base_id}.`)
+          const lines = val.tags.map(t => `- ${t.name} (id: ${t.id}, docs: ${t.knowledge_count})`)
+          return text(`Tags in ${val.knowledge_base_id} (total ${val.total}):\n${lines.join('\n')}`)
+        },
+      },
+      isConcurrencySafe: () => true,
+      async execute(args, exec) {
+        const kbId = resolveKnowledgeBaseId(optionalString(args, 'knowledge_base_id'), config, name)
+        const page = await client.listTags(kbId, {
+          page: optionalPositiveInt(args, 'page', 1, 10_000),
+          pageSize: optionalPositiveInt(args, 'page_size', 50, 50),
+          keyword: optionalString(args, 'keyword'),
+        }, exec.signal)
+        return {
+          knowledge_base_id: kbId,
+          total: page.total,
+          tags: page.items.map(tag => ({
+            id: tag.id,
+            seq_id: typeof tag.seq_id === 'number' ? tag.seq_id : 0,
+            name: tag.name,
+            color: tag.color ?? '',
+            knowledge_count: typeof tag.knowledge_count === 'number' ? tag.knowledge_count : 0,
+          })),
+        }
+      },
+    })
+  }
+
+  if (config.tools.createTag) {
+    const name = `${prefix}_create_tag`
+    tools.push({
+      name,
+      description: `Create a new tag inside a WeKnora knowledge base.${scopeNote}`,
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['name'],
+        properties: {
+          knowledge_base_id: { type: 'string', description: 'Target knowledge base ID (uses default if omitted).' },
+          name: { type: 'string', description: 'Unique tag name within the knowledge base.' },
+          color: { type: 'string', description: 'Optional display color (e.g. "#3b82f6").' },
+          sort_order: { type: 'integer', description: 'Optional sort order.' },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['knowledge_base_id', 'id', 'seq_id', 'name', 'color'],
+          properties: {
+            knowledge_base_id: { type: 'string' },
+            id: { type: 'string' },
+            seq_id: { type: 'integer' },
+            name: { type: 'string' },
+            color: { type: 'string' },
+          },
+        },
+        render(_args, raw) {
+          const val = raw as { knowledge_base_id: string, id: string, name: string }
+          return text(`Created tag "${val.name}" (id: ${val.id}) in ${val.knowledge_base_id}.`)
+        },
+      },
+      isConcurrencySafe: () => false,
+      async execute(args, exec) {
+        const kbId = resolveKnowledgeBaseId(optionalString(args, 'knowledge_base_id'), config, name)
+        const tagName = requiredString(args, 'name', name)
+        const sortRaw = argRecord(args)['sort_order']
+        const sortOrder = typeof sortRaw === 'number' && Number.isFinite(sortRaw) ? Math.floor(sortRaw) : undefined
+        const tag = await client.createTag(kbId, {
+          name: tagName,
+          color: optionalString(args, 'color'),
+          sortOrder,
+        }, exec.signal)
+        return {
+          knowledge_base_id: tag.knowledge_base_id ?? kbId,
+          id: tag.id,
+          seq_id: typeof tag.seq_id === 'number' ? tag.seq_id : 0,
+          name: tag.name,
+          color: tag.color ?? '',
+        }
+      },
+    })
+  }
+
+  if (config.tools.setDocumentTags) {
+    const name = `${prefix}_set_document_tags`
+    tools.push({
+      name,
+      description: `Add, remove, or replace tags on up to 20 documents in one knowledge base. "add" and "remove" preserve existing tags by reading each document first; "replace" overwrites all tags (an empty tag_ids clears tags).${scopeNote}`,
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['knowledge_ids', 'tag_ids'],
+        properties: {
+          knowledge_base_id: { type: 'string', description: 'Target knowledge base ID (optional when mode is add/remove; inferred from the documents).' },
+          knowledge_ids: { ...STRING_ARRAY, description: 'Document IDs to update (1..20).' },
+          tag_ids: { ...STRING_ARRAY, description: 'Tag IDs to add, remove, or set (0..50).' },
+          mode: {
+            type: 'string',
+            enum: ['add', 'remove', 'replace'],
+            description: 'How to apply tag_ids: "add" (default), "remove", or "replace".',
+          },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['knowledge_base_id', 'mode', 'updated_count', 'knowledge_ids', 'tag_ids'],
+          properties: {
+            knowledge_base_id: { type: 'string' },
+            mode: { type: 'string' },
+            updated_count: { type: 'integer' },
+            knowledge_ids: STRING_ARRAY,
+            tag_ids: STRING_ARRAY,
+          },
+        },
+        render(_args, raw) {
+          const val = raw as {
+            knowledge_base_id: string
+            mode: string
+            updated_count: number
+            knowledge_ids: string[]
+            tag_ids: string[]
+          }
+          return text(
+            `Updated tags (${val.mode}) on ${val.updated_count} document(s) in ${val.knowledge_base_id}: `
+            + `tag_ids=[${val.tag_ids.join(', ')}]`,
+          )
+        },
+      },
+      isConcurrencySafe: () => false,
+      async execute(args, exec) {
+        const knowledgeIds = [...new Set(optionalStringArray(args, 'knowledge_ids', name) ?? [])]
+        if (knowledgeIds.length === 0) {
+          throw new Error(`${name}: "knowledge_ids" must contain at least one document ID`)
+        }
+        if (knowledgeIds.length > 20) {
+          throw new Error(`${name}: "knowledge_ids" accepts at most 20 documents per call`)
+        }
+        const tagIds = [...new Set(optionalStringArray(args, 'tag_ids', name) ?? [])]
+        if (tagIds.length > 50) {
+          throw new Error(`${name}: "tag_ids" accepts at most 50 tags per call`)
+        }
+
+        const modeRaw = optionalString(args, 'mode') ?? 'add'
+        if (modeRaw !== 'add' && modeRaw !== 'remove' && modeRaw !== 'replace') {
+          throw new Error(`${name}: "mode" must be "add", "remove", or "replace"`)
+        }
+        const explicitKbId = optionalString(args, 'knowledge_base_id')
+
+        if (modeRaw === 'replace') {
+          const kbId = resolveKnowledgeBaseId(explicitKbId, config, name)
+          await client.setDocumentTagsBatch({ kb_id: kbId, knowledge_ids: knowledgeIds, tag_ids: tagIds }, exec.signal)
+          return {
+            knowledge_base_id: kbId,
+            mode: modeRaw,
+            updated_count: knowledgeIds.length,
+            knowledge_ids: knowledgeIds,
+            tag_ids: tagIds,
+          }
+        }
+
+        if (tagIds.length === 0) {
+          throw new Error(`${name}: "tag_ids" must be non-empty when mode is "${modeRaw}"`)
+        }
+
+        const docs = await Promise.all(knowledgeIds.map(id => client.getDocument(id, exec.signal)))
+        const firstDoc = docs[0]
+        if (!firstDoc) {
+          throw new Error(`${name}: no documents loaded`)
+        }
+        const kbId = explicitKbId ?? firstDoc.knowledge_base_id
+        assertKnowledgeBaseAllowed(kbId, config)
+
+        const updates: Record<string, string[]> = {}
+        const removeSet = new Set(tagIds)
+        for (const doc of docs) {
+          if (doc.knowledge_base_id !== kbId) {
+            throw new Error(
+              `${name}: document "${doc.id}" belongs to "${doc.knowledge_base_id}", expected "${kbId}"`,
+            )
+          }
+          const existing = Array.isArray(doc.tags) ? doc.tags.map(t => t.id).filter(Boolean) : []
+          updates[doc.id] = modeRaw === 'add'
+            ? [...new Set([...existing, ...tagIds])]
+            : existing.filter(id => !removeSet.has(id))
+        }
+
+        await client.setDocumentTagsBatch({ kb_id: kbId, updates }, exec.signal)
+        return {
+          knowledge_base_id: kbId,
+          mode: modeRaw,
+          updated_count: docs.length,
+          knowledge_ids: knowledgeIds,
+          tag_ids: tagIds,
+        }
+      },
+    })
+  }
+
+  tools.push(...createExtraTools(client, config, scopeNote))
+  return tools
+}
