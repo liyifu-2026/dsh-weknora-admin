@@ -1,6 +1,7 @@
 {
   "name": "dsh-weknora-admin",
-  "version": "0.3.0",
+  "version": "0.4.0",
+  "icon": "assets/logo.svg",
   "publishConfig": {
     "access": "public"
   },
@@ -41,12 +42,16 @@
       "types": "./dist/mcp.d.ts",
       "default": "./dist/mcp.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "dist",
+    "assets/logo.svg",
+    "locale/*.json",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=20.11"
@@ -61,6 +66,9 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.19.0"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",

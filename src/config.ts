@@ -1,6 +1,7 @@
-/** Plugin configuration: shape, defaults, env loader, and load-time validation. */
+/** Plugin configuration: Schemastery schema, defaults, env loader, and load-time validation. */
 
 import path from 'node:path'
+import z from '@deepseek-ai/schemastery'
 
 /** Which tools the plugin registers. Omitted entries keep their default. */
 export interface ToolToggles {
@@ -26,11 +27,41 @@ export interface ToolToggles {
   deleteKnowledgeBase?: boolean
 }
 
-/** User-supplied configuration, as written in a Cordis patch row or JSON config file. */
+/**
+ * Default per-tool registration switches.
+ * Only the 7 core ingestion/inspection tools start enabled to keep prompt schema size small
+ * (~50% smaller than registering all 14+) and keep destructive/overwrite actions opt-in.
+ */
+export const DEFAULT_TOOL_TOGGLES: Readonly<Required<ToolToggles>> = {
+  listDocuments: true,
+  getDocument: true,
+  uploadFile: true,
+  importUrl: true,
+  saveMarkdown: true,
+  reparseDocument: false,
+  deleteDocument: false,
+  listTags: false,
+  createTag: false,
+  updateTag: false,
+  deleteTag: false,
+  setDocumentTags: false,
+  listChunks: true,
+  getChunk: true,
+  updateChunk: false,
+  deleteChunk: false,
+  getKnowledgeBase: false,
+  createKnowledgeBase: false,
+  updateKnowledgeBase: false,
+  deleteKnowledgeBase: false,
+}
+
+const KNOWN_TOOL_TOGGLE_KEYS = new Set<string>(Object.keys(DEFAULT_TOOL_TOGGLES))
+
+/** User-supplied configuration, as written in a Cordis patch row, DSH Settings UI, or JSON config file. */
 export interface Config {
   /** WeKnora API root, with or without the `/api/v1` suffix. */
   baseUrl?: string
-  /** Workspace or platform API key, sent as `X-API-Key`. */
+  /** Workspace or platform API key, sent as `X-API-Key` (required at load time or via `WEKNORA_ADMIN_API_KEY`). */
   apiKey?: string
   /** Workspace id, required only for platform-scoped API keys (`X-Tenant-ID`). */
   tenantId?: string
@@ -43,9 +74,15 @@ export interface Config {
   allowedKnowledgeBaseIds?: string[]
   /**
    * Optional list of root directories from which `upload_file` may read local files.
-   * When empty, defaults at runtime to `[process.cwd()]`.
+   * When empty, falls back at runtime to the active DSH session workspace (`agent.session.header.cwd`),
+   * or `process.cwd()` outside a session.
    */
   allowedUploadRoots?: string[]
+  /**
+   * Allow `import_url` to target loopback, link-local, or private intranet IP addresses.
+   * Defaults to `false` as a defense-in-depth guard alongside server-side SSRF checks.
+   */
+  allowPrivateImportUrls?: boolean
   /** Maximum local file size in bytes accepted by `upload_file`. */
   maxUploadBytes?: number
   /** Timeout for standard JSON API requests. */
@@ -65,11 +102,12 @@ export interface Config {
 /** Configuration after defaults and validation. */
 export interface ResolvedConfig {
   baseUrl: string
-  apiKey: string | undefined
+  apiKey: string
   tenantId: string | undefined
   defaultKnowledgeBaseId: string | undefined
   allowedKnowledgeBaseIds: string[]
   allowedUploadRoots: string[]
+  allowPrivateImportUrls: boolean
   maxUploadBytes: number
   requestTimeoutMs: number
   uploadTimeoutMs: number
@@ -77,6 +115,14 @@ export interface ResolvedConfig {
   pollTimeoutMs: number
   toolPrefix: string
   tools: Required<ToolToggles>
+}
+
+export interface ResolveConfigOptions {
+  /**
+   * Environment source used as fallback for unset fields in `resolveConfig`.
+   * Defaults to `process.env`; pass `false` to disable environment fallback.
+   */
+  env?: NodeJS.ProcessEnv | false
 }
 
 const DEFAULTS = {
@@ -89,16 +135,55 @@ const DEFAULTS = {
   toolPrefix: 'weknora_admin',
 } as const
 
-/** Thrown when a patch row or env config configures this plugin in a way it cannot serve. */
+const API_ROOT = /\/api\/v\d+$/
+const TOOL_PREFIX = /^[a-z][a-z0-9_]*$/
+
+/** Schemastery schema exported for DeepSeek Harness Plugin Manager / Settings UI forms. */
+export const Config = z.object({
+  baseUrl: z.string().description('WeKnora API 地址（支持根地址或 /api/v1，未填时读取 WEKNORA_BASE_URL 或默认 http://localhost:8080/api/v1）'),
+  apiKey: z.string().role('secret').description('WeKnora API Key（必填，未填时读取 WEKNORA_ADMIN_API_KEY；日常入库需 retrieve + ingest 权限）'),
+  tenantId: z.string().description('可选工作空间 Tenant ID（仅平台级 API Key 需要，未填时读取 WEKNORA_ADMIN_TENANT_ID）'),
+  defaultKnowledgeBaseId: z.string().description('默认目标知识库 ID（工具调用省略 knowledge_base_id 时使用）'),
+  allowedKnowledgeBaseIds: z.array(z.string()).description('写入白名单知识库 ID 列表（非空时限制所有操作仅限列表内知识库）'),
+  allowedUploadRoots: z.array(z.string()).description('允许本地上传的根目录列表（留空时优先回退当前会话工作区，再回退进程 cwd）'),
+  allowPrivateImportUrls: z.boolean().default(false).description('是否允许 import_url 抓取内网/回环地址（默认 false，仅内网环境按需开启）'),
+  maxUploadBytes: z.number().step(1).min(1).default(DEFAULTS.maxUploadBytes).description('单次本地上传最大字节数（默认 50MB）'),
+  requestTimeoutMs: z.number().step(1).min(1).default(DEFAULTS.requestTimeoutMs).description('普通 API 请求超时毫秒数'),
+  uploadTimeoutMs: z.number().step(1).min(1).default(DEFAULTS.uploadTimeoutMs).description('文件上传/URL 导入超时毫秒数'),
+  pollIntervalMs: z.number().step(1).min(1).default(DEFAULTS.pollIntervalMs).description('wait=true 轮询解析状态间隔毫秒数'),
+  pollTimeoutMs: z.number().step(1).min(1).default(DEFAULTS.pollTimeoutMs).description('wait=true 最大等待超时毫秒数'),
+  toolPrefix: z.string().pattern(TOOL_PREFIX).default(DEFAULTS.toolPrefix).description('工具名前缀（默认 weknora_admin，避免与只读检索插件冲突）'),
+  tools: z.object({
+    listDocuments: z.boolean().default(DEFAULT_TOOL_TOGGLES.listDocuments).description('列出知识库文档'),
+    getDocument: z.boolean().default(DEFAULT_TOOL_TOGGLES.getDocument).description('查询文档元数据与解析进度（支持 wait 轮询）'),
+    uploadFile: z.boolean().default(DEFAULT_TOOL_TOGGLES.uploadFile).description('上传本地文件入库'),
+    importUrl: z.boolean().default(DEFAULT_TOOL_TOGGLES.importUrl).description('通过 URL 导入网页或文件'),
+    saveMarkdown: z.boolean().default(DEFAULT_TOOL_TOGGLES.saveMarkdown).description('新建或覆盖手工 Markdown 文档（覆盖现有文档需 confirm: true）'),
+    reparseDocument: z.boolean().default(DEFAULT_TOOL_TOGGLES.reparseDocument).description('高危覆盖：重新解析文档并清空手工分块修改（默认关闭，需 confirm: true）'),
+    deleteDocument: z.boolean().default(DEFAULT_TOOL_TOGGLES.deleteDocument).description('高危删除：批量删除文档（默认关闭，需 confirm: true）'),
+    listTags: z.boolean().default(DEFAULT_TOOL_TOGGLES.listTags).description('列出知识库标签（默认关闭）'),
+    createTag: z.boolean().default(DEFAULT_TOOL_TOGGLES.createTag).description('新建标签（默认关闭）'),
+    updateTag: z.boolean().default(DEFAULT_TOOL_TOGGLES.updateTag).description('修改标签名称/颜色/排序（默认关闭）'),
+    deleteTag: z.boolean().default(DEFAULT_TOOL_TOGGLES.deleteTag).description('高危删除：删除标签（默认关闭，需 confirm: true）'),
+    setDocumentTags: z.boolean().default(DEFAULT_TOOL_TOGGLES.setDocumentTags).description('为文档增删/替换标签（默认关闭）'),
+    listChunks: z.boolean().default(DEFAULT_TOOL_TOGGLES.listChunks).description('列出文档分块与修订号'),
+    getChunk: z.boolean().default(DEFAULT_TOOL_TOGGLES.getChunk).description('读取单个分块完整内容与修订号'),
+    updateChunk: z.boolean().default(DEFAULT_TOOL_TOGGLES.updateChunk).description('修改分块正文或启停状态（默认关闭，带乐观锁）'),
+    deleteChunk: z.boolean().default(DEFAULT_TOOL_TOGGLES.deleteChunk).description('高危删除：删除单个分块（默认关闭，需 confirm: true）'),
+    getKnowledgeBase: z.boolean().default(DEFAULT_TOOL_TOGGLES.getKnowledgeBase).description('查看知识库配置与计数（默认关闭）'),
+    createKnowledgeBase: z.boolean().default(DEFAULT_TOOL_TOGGLES.createKnowledgeBase).description('创建知识库（默认关闭，需 manage_kbs 权限）'),
+    updateKnowledgeBase: z.boolean().default(DEFAULT_TOOL_TOGGLES.updateKnowledgeBase).description('更新知识库设置（默认关闭，需 manage_kbs 权限）'),
+    deleteKnowledgeBase: z.boolean().default(DEFAULT_TOOL_TOGGLES.deleteKnowledgeBase).description('高危删除：永久删除整个知识库（默认关闭，需精确匹配库名）'),
+  }).collapse().description('各工具启用开关（默认仅启用 7 个核心入库/查看工具）'),
+})
+
+/** Thrown when a patch row, UI form, or env config configures this plugin in a way it cannot serve. */
 export class ConfigError extends Error {
   constructor(violations: string[]) {
     super(`dsh-weknora-admin configuration is invalid:\n  - ${violations.join('\n  - ')}`)
     this.name = 'ConfigError'
   }
 }
-
-const API_ROOT = /\/api\/v\d+$/
-const TOOL_PREFIX = /^[a-z][a-z0-9_]*$/
 
 /** Normalize a WeKnora base URL to an `/api/vN` root. */
 export function normalizeBaseUrl(raw: string): string {
@@ -151,7 +236,7 @@ function parseCsvEnv(raw: string | undefined): string[] | undefined {
 
 /**
  * Build a `Config` object from environment variables (used by the stdio MCP
- * server and CLI entrypoints).
+ * server, CLI entrypoints, and as fallback inside `resolveConfig`).
  */
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
   const cfg: Config = {}
@@ -165,10 +250,26 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
   if (allowedKbs !== undefined) cfg.allowedKnowledgeBaseIds = allowedKbs
   const allowedRoots = parseCsvEnv(env['WEKNORA_ADMIN_ALLOWED_UPLOAD_ROOTS'])
   if (allowedRoots !== undefined) cfg.allowedUploadRoots = allowedRoots
+  if (env['WEKNORA_ADMIN_ALLOW_PRIVATE_URLS'] === 'true') {
+    cfg.allowPrivateImportUrls = true
+  }
   if (env['WEKNORA_ADMIN_TOOL_PREFIX']?.trim()) cfg.toolPrefix = env['WEKNORA_ADMIN_TOOL_PREFIX'].trim()
 
   const tools: ToolToggles = {}
   let hasTools = false
+  if (env['WEKNORA_ADMIN_ENABLE_TAGS'] === 'true') {
+    tools.listTags = true
+    tools.createTag = true
+    tools.updateTag = true
+    tools.setDocumentTags = true
+    hasTools = true
+  }
+  if (env['WEKNORA_ADMIN_ENABLE_MAINTENANCE'] === 'true') {
+    tools.reparseDocument = true
+    tools.updateChunk = true
+    tools.getKnowledgeBase = true
+    hasTools = true
+  }
   if (env['WEKNORA_ADMIN_ENABLE_DESTRUCTIVE'] === 'true') {
     tools.deleteDocument = true
     tools.deleteChunk = true
@@ -176,6 +277,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
     hasTools = true
   }
   if (env['WEKNORA_ADMIN_ENABLE_KB_MANAGEMENT'] === 'true') {
+    tools.getKnowledgeBase = true
     tools.createKnowledgeBase = true
     tools.updateKnowledgeBase = true
     hasTools = true
@@ -205,17 +307,25 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
 }
 
 /**
- * Apply defaults and reject an unusable configuration while the plugin loads,
- * so misconfigurations surface at boot instead of inside a model tool call.
+ * Apply env fallbacks, defaults, and reject an unusable configuration while
+ * the plugin loads, so misconfigurations surface at boot instead of inside a
+ * model tool call.
  */
-export function resolveConfig(raw: Config | undefined): ResolvedConfig {
+export function resolveConfig(
+  raw: Config | undefined,
+  options: ResolveConfigOptions = {},
+): ResolvedConfig {
   const violations: string[] = []
   const config = raw ?? {}
   if (typeof config !== 'object' || Array.isArray(config)) {
     throw new ConfigError(['config must be an object'])
   }
 
-  const baseUrlInput = optionalString(config.baseUrl, 'baseUrl', violations) ?? DEFAULTS.baseUrl
+  const envCfg = options.env === false ? {} : configFromEnv(options.env ?? process.env)
+
+  const baseUrlInput = optionalString(config.baseUrl, 'baseUrl', violations)
+    ?? envCfg.baseUrl
+    ?? DEFAULTS.baseUrl
   let baseUrl: string = DEFAULTS.baseUrl
   try {
     const url = new URL(normalizeBaseUrl(baseUrlInput))
@@ -227,18 +337,46 @@ export function resolveConfig(raw: Config | undefined): ResolvedConfig {
     violations.push(`baseUrl must be an absolute URL, received ${JSON.stringify(baseUrlInput)}`)
   }
 
-  const toolPrefix = optionalString(config.toolPrefix, 'toolPrefix', violations) ?? DEFAULTS.toolPrefix
+  const beforeApiKeyViolations = violations.length
+  const rawApiKey = optionalString(config.apiKey, 'apiKey', violations)
+  const hadApiKeyTypeError = violations.length > beforeApiKeyViolations
+  const apiKey = rawApiKey ?? envCfg.apiKey
+  if (apiKey === undefined && !hadApiKeyTypeError) {
+    violations.push('apiKey is required (configure apiKey in plugin settings or set WEKNORA_ADMIN_API_KEY)')
+  }
+
+  const tenantId = optionalString(config.tenantId, 'tenantId', violations) ?? envCfg.tenantId
+  const defaultKnowledgeBaseId = optionalString(config.defaultKnowledgeBaseId, 'defaultKnowledgeBaseId', violations)
+    ?? envCfg.defaultKnowledgeBaseId
+
+  const toolPrefix = optionalString(config.toolPrefix, 'toolPrefix', violations)
+    ?? envCfg.toolPrefix
+    ?? DEFAULTS.toolPrefix
   if (!TOOL_PREFIX.test(toolPrefix)) {
     violations.push(`toolPrefix must match ${String(TOOL_PREFIX)}, received ${JSON.stringify(toolPrefix)}`)
   }
 
-  const toolToggles = config.tools ?? {}
-  if (typeof toolToggles !== 'object' || Array.isArray(toolToggles)) {
+  const rawToolsVal: unknown = config.tools
+  const rawToolsValid = rawToolsVal === undefined
+    || (typeof rawToolsVal === 'object' && rawToolsVal !== null && !Array.isArray(rawToolsVal))
+  if (!rawToolsValid) {
     violations.push('tools must be an object of booleans')
   }
+  const rawTools = rawToolsValid && rawToolsVal !== undefined ? rawToolsVal as Record<string, unknown> : {}
+  const envTools = (envCfg.tools ?? {}) as Record<string, unknown>
+  const mergedRawTools: Record<string, unknown> = {
+    ...envTools,
+    ...rawTools,
+  }
+  for (const key of Object.keys(mergedRawTools)) {
+    if (!KNOWN_TOOL_TOGGLE_KEYS.has(key)) {
+      violations.push(`unknown tool toggle "tools.${key}"`)
+    }
+  }
 
-  const defaultKnowledgeBaseId = optionalString(config.defaultKnowledgeBaseId, 'defaultKnowledgeBaseId', violations)
-  const allowedKnowledgeBaseIds = stringList(config.allowedKnowledgeBaseIds, 'allowedKnowledgeBaseIds', violations) ?? []
+  const allowedKnowledgeBaseIds = config.allowedKnowledgeBaseIds !== undefined
+    ? (stringList(config.allowedKnowledgeBaseIds, 'allowedKnowledgeBaseIds', violations) ?? [])
+    : (envCfg.allowedKnowledgeBaseIds ?? [])
   if (
     defaultKnowledgeBaseId !== undefined
     && allowedKnowledgeBaseIds.length > 0
@@ -249,16 +387,28 @@ export function resolveConfig(raw: Config | undefined): ResolvedConfig {
     )
   }
 
-  const rawRoots = stringList(config.allowedUploadRoots, 'allowedUploadRoots', violations) ?? []
+  const rawRoots = config.allowedUploadRoots !== undefined
+    ? (stringList(config.allowedUploadRoots, 'allowedUploadRoots', violations) ?? [])
+    : (envCfg.allowedUploadRoots ?? [])
   const allowedUploadRoots = rawRoots.map(root => path.resolve(root))
+
+  const allowPrivateImportUrls = config.allowPrivateImportUrls !== undefined
+    ? toggle(config.allowPrivateImportUrls, 'allowPrivateImportUrls', false, violations)
+    : (envCfg.allowPrivateImportUrls ?? false)
+
+  const resolvedToggle = (key: keyof ToolToggles): boolean => {
+    const candidate = rawTools[key] !== undefined ? rawTools[key] : envTools[key]
+    return toggle(candidate, `tools.${key}`, DEFAULT_TOOL_TOGGLES[key], violations)
+  }
 
   const resolved: ResolvedConfig = {
     baseUrl,
-    apiKey: optionalString(config.apiKey, 'apiKey', violations),
-    tenantId: optionalString(config.tenantId, 'tenantId', violations),
+    apiKey: apiKey ?? '',
+    tenantId,
     defaultKnowledgeBaseId,
     allowedKnowledgeBaseIds,
     allowedUploadRoots,
+    allowPrivateImportUrls,
     maxUploadBytes: positiveInt(config.maxUploadBytes, 'maxUploadBytes', violations) ?? DEFAULTS.maxUploadBytes,
     requestTimeoutMs: positiveInt(config.requestTimeoutMs, 'requestTimeoutMs', violations) ?? DEFAULTS.requestTimeoutMs,
     uploadTimeoutMs: positiveInt(config.uploadTimeoutMs, 'uploadTimeoutMs', violations) ?? DEFAULTS.uploadTimeoutMs,
@@ -266,26 +416,26 @@ export function resolveConfig(raw: Config | undefined): ResolvedConfig {
     pollTimeoutMs: positiveInt(config.pollTimeoutMs, 'pollTimeoutMs', violations) ?? DEFAULTS.pollTimeoutMs,
     toolPrefix,
     tools: {
-      listDocuments: toggle(toolToggles.listDocuments, 'tools.listDocuments', true, violations),
-      getDocument: toggle(toolToggles.getDocument, 'tools.getDocument', true, violations),
-      uploadFile: toggle(toolToggles.uploadFile, 'tools.uploadFile', true, violations),
-      importUrl: toggle(toolToggles.importUrl, 'tools.importUrl', true, violations),
-      saveMarkdown: toggle(toolToggles.saveMarkdown, 'tools.saveMarkdown', true, violations),
-      reparseDocument: toggle(toolToggles.reparseDocument, 'tools.reparseDocument', true, violations),
-      deleteDocument: toggle(toolToggles.deleteDocument, 'tools.deleteDocument', false, violations),
-      listTags: toggle(toolToggles.listTags, 'tools.listTags', true, violations),
-      createTag: toggle(toolToggles.createTag, 'tools.createTag', true, violations),
-      updateTag: toggle(toolToggles.updateTag, 'tools.updateTag', true, violations),
-      deleteTag: toggle(toolToggles.deleteTag, 'tools.deleteTag', false, violations),
-      setDocumentTags: toggle(toolToggles.setDocumentTags, 'tools.setDocumentTags', true, violations),
-      listChunks: toggle(toolToggles.listChunks, 'tools.listChunks', true, violations),
-      getChunk: toggle(toolToggles.getChunk, 'tools.getChunk', true, violations),
-      updateChunk: toggle(toolToggles.updateChunk, 'tools.updateChunk', true, violations),
-      deleteChunk: toggle(toolToggles.deleteChunk, 'tools.deleteChunk', false, violations),
-      getKnowledgeBase: toggle(toolToggles.getKnowledgeBase, 'tools.getKnowledgeBase', true, violations),
-      createKnowledgeBase: toggle(toolToggles.createKnowledgeBase, 'tools.createKnowledgeBase', false, violations),
-      updateKnowledgeBase: toggle(toolToggles.updateKnowledgeBase, 'tools.updateKnowledgeBase', false, violations),
-      deleteKnowledgeBase: toggle(toolToggles.deleteKnowledgeBase, 'tools.deleteKnowledgeBase', false, violations),
+      listDocuments: resolvedToggle('listDocuments'),
+      getDocument: resolvedToggle('getDocument'),
+      uploadFile: resolvedToggle('uploadFile'),
+      importUrl: resolvedToggle('importUrl'),
+      saveMarkdown: resolvedToggle('saveMarkdown'),
+      reparseDocument: resolvedToggle('reparseDocument'),
+      deleteDocument: resolvedToggle('deleteDocument'),
+      listTags: resolvedToggle('listTags'),
+      createTag: resolvedToggle('createTag'),
+      updateTag: resolvedToggle('updateTag'),
+      deleteTag: resolvedToggle('deleteTag'),
+      setDocumentTags: resolvedToggle('setDocumentTags'),
+      listChunks: resolvedToggle('listChunks'),
+      getChunk: resolvedToggle('getChunk'),
+      updateChunk: resolvedToggle('updateChunk'),
+      deleteChunk: resolvedToggle('deleteChunk'),
+      getKnowledgeBase: resolvedToggle('getKnowledgeBase'),
+      createKnowledgeBase: resolvedToggle('createKnowledgeBase'),
+      updateKnowledgeBase: resolvedToggle('updateKnowledgeBase'),
+      deleteKnowledgeBase: resolvedToggle('deleteKnowledgeBase'),
     },
   }
 

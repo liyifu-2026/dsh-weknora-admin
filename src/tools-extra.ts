@@ -58,7 +58,7 @@ export function createExtraTools(
     const name = `${prefix}_delete_document`
     tools.push({
       name,
-      description: `Asynchronously delete 1 to 20 documents (and their chunks/embeddings) from one knowledge base. Requires confirm: true.${scopeNote}`,
+      description: `DESTRUCTIVE: Asynchronously delete 1 to 20 documents (and their chunks/embeddings) from one knowledge base. Requires confirm: true.${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -186,7 +186,7 @@ export function createExtraTools(
     const name = `${prefix}_delete_tag`
     tools.push({
       name,
-      description: `Delete a tag from a WeKnora knowledge base. Requires confirm: true.${scopeNote}`,
+      description: `DESTRUCTIVE: Delete a tag from a WeKnora knowledge base. Requires confirm: true.${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -399,7 +399,7 @@ export function createExtraTools(
     const name = `${prefix}_delete_chunk`
     tools.push({
       name,
-      description: `Delete a single chunk from a document. Requires confirm: true.${scopeNote}`,
+      description: `DESTRUCTIVE: Delete a single chunk from a document. Requires confirm: true.${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -444,7 +444,7 @@ export function createExtraTools(
     const name = `${prefix}_get_knowledge_base`
     tools.push({
       name,
-      description: `Inspect settings and counts of a WeKnora knowledge base.${scopeNote}`,
+      description: `Inspect settings and counts of a WeKnora knowledge base. Note: KB-level chunk_count may lag or report 0; use list_chunks for exact per-document chunk counts.${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -586,7 +586,7 @@ export function createExtraTools(
     const name = `${prefix}_delete_knowledge_base`
     tools.push({
       name,
-      description: `Permanently delete an entire knowledge base and all of its documents. Requires explicit knowledge_base_id and confirm_name matching the KB's exact name.${scopeNote}`,
+      description: `DESTRUCTIVE: Permanently delete an entire knowledge base and all of its documents. Requires explicit knowledge_base_id and confirm_name matching the KB's exact name.${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,

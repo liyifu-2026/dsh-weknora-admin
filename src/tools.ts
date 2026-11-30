@@ -3,7 +3,12 @@
 import path from 'node:path'
 import type { KnowledgeRecord, WeknoraAdminClient } from './client.ts'
 import type { ResolvedConfig } from './config.ts'
-import { assertKnowledgeBaseAllowed, resolveKnowledgeBaseId, resolveSafeUploadPath } from './guards.ts'
+import {
+  assertKnowledgeBaseAllowed,
+  assertSafeImportUrl,
+  resolveKnowledgeBaseId,
+  resolveSafeUploadPath,
+} from './guards.ts'
 import type { JsonSchemaNode, ToolDefinition } from './harness.ts'
 import {
   DOCUMENT_SUMMARY_SCHEMA,
@@ -16,6 +21,7 @@ import {
   optionalStringArray,
   optionalStringMap,
   projectDocument,
+  requiredConfirm,
   requiredString,
   text,
   type DocumentSummary,
@@ -60,6 +66,7 @@ const READ_ONLY_SUFFIXES = new Set([
 ])
 
 const DESTRUCTIVE_SUFFIXES = new Set([
+  'reparse_document',
   'delete_document',
   'delete_chunk',
   'delete_tag',
@@ -134,24 +141,24 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
     const name = `${prefix}_list_documents`
     tools.push({
       name,
-      description: `List documents in a WeKnora knowledge base with optional filters (parse_status, tag_ids, keyword, file_type, folder_path).${scopeNote}`,
+      description: `List documents in a WeKnora knowledge base with optional filters.${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          knowledge_base_id: { type: 'string', description: 'Target knowledge base ID (uses default if omitted).' },
+          knowledge_base_id: { type: 'string', description: 'KB ID (uses default if omitted).' },
           parse_status: {
             type: 'string',
             enum: ['pending', 'processing', 'finalizing', 'completed', 'failed', 'cancelled', 'deleting'],
-            description: 'Filter by parse status (e.g. "failed" to find broken documents).',
+            description: 'Parse status filter.',
           },
-          tag_ids: { ...STRING_ARRAY, description: 'Filter by tag IDs (OR semantics).' },
-          keyword: { type: 'string', description: 'Substring match on title or file_name.' },
-          file_type: { type: 'string', description: 'Filter by file type (e.g. pdf, md, manual, url).' },
-          folder_path: { type: 'string', description: 'Filter by relative folder path ("" for root).' },
-          folder_recursive: { type: 'boolean', description: 'Include nested subfolders when folder_path is set.' },
-          page: { type: 'integer', description: '1-based page number (default 1).' },
-          page_size: { type: 'integer', description: 'Results per page (default 20, max 50).' },
+          tag_ids: { ...STRING_ARRAY, description: 'Tag IDs (OR).' },
+          keyword: { type: 'string', description: 'Title/file_name substring.' },
+          file_type: { type: 'string', description: 'File type (pdf, md, manual, url).' },
+          folder_path: { type: 'string', description: 'Relative folder path ("" for root).' },
+          folder_recursive: { type: 'boolean', description: 'Include subfolders.' },
+          page: { type: 'integer', description: '1-based page (default 1).' },
+          page_size: { type: 'integer', description: 'Per page (default 20, max 50).' },
           sort_by: { type: 'string', enum: ['created_at', 'updated_at', 'file_name'] },
           sort_order: { type: 'string', enum: ['asc', 'desc'] },
         },
@@ -260,7 +267,7 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
     const name = `${prefix}_upload_file`
     tools.push({
       name,
-      description: `Upload a local file (within allowedUploadRoots) into a WeKnora knowledge base.${scopeNote}`,
+      description: `Upload a local file (within allowedUploadRoots or the current session workspace) into a WeKnora knowledge base.${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -286,7 +293,8 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
       async execute(args, exec) {
         const kbId = resolveKnowledgeBaseId(optionalString(args, 'knowledge_base_id'), config, name)
         const filePath = requiredString(args, 'file_path', name)
-        const { resolvedPath } = await resolveSafeUploadPath(filePath, config)
+        const sessionCwd = exec.agent?.session?.header?.cwd
+        const { resolvedPath } = await resolveSafeUploadPath(filePath, config, sessionCwd)
         const res = await client.uploadFile(kbId, {
           filePath: resolvedPath,
           fileName: optionalString(args, 'file_name') ?? path.basename(resolvedPath),
@@ -338,17 +346,9 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
       async execute(args, exec) {
         const kbId = resolveKnowledgeBaseId(optionalString(args, 'knowledge_base_id'), config, name)
         const rawUrl = requiredString(args, 'url', name)
-        let parsed: URL
-        try {
-          parsed = new URL(rawUrl)
-        } catch {
-          throw new Error(`${name}: "url" must be a valid absolute URL`)
-        }
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          throw new Error(`${name}: "url" must use http or https`)
-        }
+        const safeUrl = assertSafeImportUrl(rawUrl, config, name)
         const res = await client.importUrl(kbId, {
-          url: parsed.toString(),
+          url: safeUrl,
           title: optionalString(args, 'title'),
           fileName: optionalString(args, 'file_name'),
           fileType: optionalString(args, 'file_type'),
@@ -372,18 +372,19 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
     const name = `${prefix}_save_markdown`
     tools.push({
       name,
-      description: `Create a new manual Markdown document or replace an existing manual document (pass knowledge_id to update). Defaults status to "publish" so it is indexed.${scopeNote}`,
+      description: `Create a new manual Markdown document, or OVERWRITE an existing one in full when knowledge_id is passed (overwriting requires confirm: true). Defaults status to "publish" so it is indexed.${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,
         required: ['content'],
         properties: {
           knowledge_base_id: { type: 'string', description: 'Target KB ID when creating a new document.' },
-          knowledge_id: { type: 'string', description: 'Existing manual document ID to replace in full (omit to create).' },
+          knowledge_id: { type: 'string', description: 'Existing manual document ID to replace in full (requires confirm: true; omit to create).' },
           title: { type: 'string', description: 'Document title.' },
           content: { type: 'string', description: 'Complete Markdown body (not a diff when updating).' },
           status: { type: 'string', enum: ['publish', 'draft'], description: '"publish" indexes the document (default); "draft" keeps it unindexed.' },
           tag_ids: { ...STRING_ARRAY, description: 'Tag IDs to set on the document.' },
+          confirm: { type: 'boolean', description: 'Must be true when knowledge_id is set (replaces entire document body).' },
           wait: { type: 'boolean', description: 'Wait for parsing/indexing to complete.' },
         },
       },
@@ -398,6 +399,11 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
       async execute(args, exec) {
         const content = requiredString(args, 'content', name)
         const knowledgeId = optionalString(args, 'knowledge_id')
+        if (knowledgeId !== undefined && argRecord(args)['confirm'] !== true) {
+          throw new Error(
+            `${name}: overwriting existing document "${knowledgeId}" replaces its entire body and requires explicit confirm: true`,
+          )
+        }
         const statusRaw = optionalString(args, 'status')
         const status: 'draft' | 'publish' = statusRaw === 'draft' ? 'draft' : 'publish'
         const title = optionalString(args, 'title')
@@ -436,13 +442,14 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
     const name = `${prefix}_reparse_document`
     tools.push({
       name,
-      description: `Re-enqueue parsing and indexing for an existing document (useful after parse failures).${scopeNote}`,
+      description: `DESTRUCTIVE OVERWRITE: Re-enqueue parsing and indexing for an existing document, discarding any manual chunk edits. Requires confirm: true.${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,
-        required: ['knowledge_id'],
+        required: ['knowledge_id', 'confirm'],
         properties: {
           knowledge_id: { type: 'string', description: 'Document ID to reparse.' },
+          confirm: { type: 'boolean', description: 'Must be true to reparse and discard manual chunk edits.' },
           wait: { type: 'boolean', description: 'Wait for reparsing to reach a terminal status.' },
         },
       },
@@ -455,6 +462,7 @@ export function createTools(client: WeknoraAdminClient, config: ResolvedConfig):
       timeoutMs: config.pollTimeoutMs + 10_000,
       isConcurrencySafe: () => false,
       async execute(args, exec) {
+        requiredConfirm(args, name)
         const knowledgeId = requiredString(args, 'knowledge_id', name)
         const existing = await client.getDocument(knowledgeId, exec.signal)
         assertKnowledgeBaseAllowed(existing.knowledge_base_id, config)

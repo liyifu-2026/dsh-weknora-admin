@@ -334,7 +334,7 @@ export class WeknoraAdminClient {
       Accept: 'application/json',
       ...extra,
     }
-    if (this.config.apiKey !== undefined) headers['X-API-Key'] = this.config.apiKey
+    if (this.config.apiKey !== '') headers['X-API-Key'] = this.config.apiKey
     if (this.config.tenantId !== undefined) headers['X-Tenant-ID'] = this.config.tenantId
     return headers
   }

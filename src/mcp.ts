@@ -56,6 +56,7 @@ function isResolvedConfig(value: Config | ResolvedConfig): value is ResolvedConf
     'tools' in value
     && value.tools !== undefined
     && typeof (value as ResolvedConfig).tools.listDocuments === 'boolean'
+    && typeof (value as ResolvedConfig).allowPrivateImportUrls === 'boolean'
     && Array.isArray((value as ResolvedConfig).allowedKnowledgeBaseIds)
     && typeof (value as ResolvedConfig).toolPrefix === 'string'
   )
@@ -94,7 +95,7 @@ export class McpServer {
     this.config = isResolvedConfig(rawConfig) ? rawConfig : resolveConfig(rawConfig)
     const client = options.client ?? new WeknoraAdminClient(this.config)
     this.serverName = options.serverName ?? 'dsh-weknora-admin'
-    this.serverVersion = options.serverVersion ?? '0.3.0'
+    this.serverVersion = options.serverVersion ?? '0.4.0'
     this.tools = createTools(client, this.config)
     this.toolMap = new Map(this.tools.map(tool => [tool.name, tool]))
   }

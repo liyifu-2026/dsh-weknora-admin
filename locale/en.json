@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "WeKnora Admin",
+    "description": "Document ingestion, parsing monitor, chunk editing, and tag/KB administration for WeKnora."
+  }
+}

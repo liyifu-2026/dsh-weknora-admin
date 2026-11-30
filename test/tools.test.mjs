@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import { WeknoraAdminClient, apply, createTools, getToolAnnotations, resolveConfig } from '../dist/index.js'
 import { assertLosslessJson, assertSupportedSchema, validate } from './helpers/json-schema.mjs'
 
+const NO_ENV = { env: false }
+
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -13,8 +15,8 @@ function jsonResponse(body, status = 200) {
   })
 }
 
-async function invoke(tool, args) {
-  const value = await tool.execute(args, { signal: AbortSignal.timeout(2000) })
+async function invoke(tool, args, execExtra = {}) {
+  const value = await tool.execute(args, { signal: AbortSignal.timeout(2000), ...execExtra })
   assertLosslessJson(value, tool.name)
   assert.deepEqual(validate(tool.output.schema, value), [])
   const blocks = tool.output.render(args, value)
@@ -46,12 +48,23 @@ const ALL_20_TOOLS = {
   deleteKnowledgeBase: true,
 }
 
-test('default config registers 14 non-destructive tools; full opt-in registers all 20 within DSH schema subset', () => {
-  const defaultCfg = resolveConfig({})
+test('default config registers 7 core tools; full opt-in registers all 20 within DSH schema subset', () => {
+  const defaultCfg = resolveConfig({ apiKey: 'sk-test' }, NO_ENV)
   const defaultTools = createTools(new WeknoraAdminClient(defaultCfg), defaultCfg)
-  assert.equal(defaultTools.length, 14)
+  assert.deepEqual(
+    defaultTools.map(t => t.name),
+    [
+      'weknora_admin_list_documents',
+      'weknora_admin_get_document',
+      'weknora_admin_upload_file',
+      'weknora_admin_import_url',
+      'weknora_admin_save_markdown',
+      'weknora_admin_list_chunks',
+      'weknora_admin_get_chunk',
+    ],
+  )
 
-  const fullCfg = resolveConfig({ tools: ALL_20_TOOLS })
+  const fullCfg = resolveConfig({ apiKey: 'sk-test', tools: ALL_20_TOOLS }, NO_ENV)
   const allTools = createTools(new WeknoraAdminClient(fullCfg), fullCfg)
   assert.equal(allTools.length, 20)
   for (const tool of allTools) {
@@ -60,8 +73,8 @@ test('default config registers 14 non-destructive tools; full opt-in registers a
   }
 })
 
-test('read/write concurrency safety and MCP tool annotations match tool semantics', () => {
-  const cfg = resolveConfig({ tools: ALL_20_TOOLS })
+test('read/write concurrency safety and MCP tool annotations match tool semantics (including reparse)', () => {
+  const cfg = resolveConfig({ apiKey: 'sk-test', tools: ALL_20_TOOLS }, NO_ENV)
   const tools = new Map(createTools(new WeknoraAdminClient(cfg), cfg).map(t => [t.name, t]))
 
   for (const readName of [
@@ -78,6 +91,7 @@ test('read/write concurrency safety and MCP tool annotations match tool semantic
   }
 
   for (const delName of [
+    'weknora_admin_reparse_document',
     'weknora_admin_delete_document',
     'weknora_admin_delete_chunk',
     'weknora_admin_delete_tag',
@@ -91,7 +105,11 @@ test('read/write concurrency safety and MCP tool annotations match tool semantic
 
 test('set_document_tags add and remove preserve existing tags before calling PUT /knowledge/tags', async () => {
   const requests = []
-  const cfg = resolveConfig({ allowedKnowledgeBaseIds: ['kb-1'] })
+  const cfg = resolveConfig({
+    apiKey: 'sk-test',
+    allowedKnowledgeBaseIds: ['kb-1'],
+    tools: { setDocumentTags: true },
+  }, NO_ENV)
   const client = new WeknoraAdminClient(cfg, async (url, init) => {
     const reqUrl = new URL(String(url))
     const body = init.body ? JSON.parse(String(init.body)) : undefined
@@ -146,20 +164,131 @@ test('set_document_tags add and remove preserve existing tags before calling PUT
   })
 })
 
-test('v0.1 + v0.2 tools validate outputs, enforce allow-lists, confirm flags, and KB delete confirm_name', async () => {
+test('upload_file falls back to agent.session.header.cwd and import_url blocks private URLs', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'weknora-session-upload-'))
+  try {
+    const filePath = join(workspace, 'note.md')
+    await writeFile(filePath, '# Daily Note', 'utf8')
+
+    const cfg = resolveConfig({
+      apiKey: 'sk-test',
+      defaultKnowledgeBaseId: 'kb-1',
+    }, NO_ENV)
+    const client = new WeknoraAdminClient(cfg, async url => {
+      const reqUrl = new URL(String(url))
+      if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-1/knowledge/file') {
+        return jsonResponse({
+          success: true,
+          data: { id: 'doc-ws', knowledge_base_id: 'kb-1', title: 'note.md', parse_status: 'completed' },
+        })
+      }
+      throw new Error(`Unexpected: ${reqUrl.pathname}`)
+    })
+
+    const tools = new Map(createTools(client, cfg).map(t => [t.name, t]))
+    const uploaded = await invoke(
+      tools.get('weknora_admin_upload_file'),
+      { file_path: 'note.md' },
+      { agent: { session: { header: { cwd: workspace } } } },
+    )
+    assert.equal(uploaded.value.document.knowledge_id, 'doc-ws')
+
+    await assert.rejects(
+      tools.get('weknora_admin_import_url').execute(
+        { url: 'http://127.0.0.1:8080/internal' },
+        { signal: AbortSignal.timeout(1000) },
+      ),
+      /private or loopback address/,
+    )
+    await assert.rejects(
+      tools.get('weknora_admin_import_url').execute(
+        { url: 'http://169.254.169.254/latest/meta-data/' },
+        { signal: AbortSignal.timeout(1000) },
+      ),
+      /private or loopback address/,
+    )
+  } finally {
+    await rm(workspace, { recursive: true, force: true })
+  }
+})
+
+test('save_markdown overwrite and reparse_document enforce confirm: true while create remains frictionless', async () => {
+  const cfg = resolveConfig({
+    apiKey: 'sk-test',
+    defaultKnowledgeBaseId: 'kb-allowed',
+    allowedKnowledgeBaseIds: ['kb-allowed'],
+    tools: { reparseDocument: true },
+  }, NO_ENV)
+  const client = new WeknoraAdminClient(cfg, async (url, init) => {
+    const reqUrl = new URL(String(url))
+    if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-allowed/knowledge/manual' && init.method === 'POST') {
+      return jsonResponse({
+        success: true,
+        data: { id: 'doc-new', knowledge_base_id: 'kb-allowed', title: 'New', parse_status: 'completed' },
+      })
+    }
+    if (reqUrl.pathname === '/api/v1/knowledge/doc-existing' && init.method === 'GET') {
+      return jsonResponse({
+        success: true,
+        data: { id: 'doc-existing', knowledge_base_id: 'kb-allowed', title: 'Existing', parse_status: 'completed' },
+      })
+    }
+    if (reqUrl.pathname === '/api/v1/knowledge/manual/doc-existing' && init.method === 'PUT') {
+      return jsonResponse({
+        success: true,
+        data: { id: 'doc-existing', knowledge_base_id: 'kb-allowed', title: 'Updated', parse_status: 'completed' },
+      })
+    }
+    if (reqUrl.pathname === '/api/v1/knowledge/doc-existing/reparse' && init.method === 'POST') {
+      return jsonResponse({
+        success: true,
+        data: { id: 'doc-existing', knowledge_base_id: 'kb-allowed', title: 'Existing', parse_status: 'pending' },
+      })
+    }
+    throw new Error(`Unexpected: ${init.method} ${reqUrl.pathname}`)
+  })
+
+  const tools = new Map(createTools(client, cfg).map(t => [t.name, t]))
+  const saveMd = tools.get('weknora_admin_save_markdown')
+  const reparse = tools.get('weknora_admin_reparse_document')
+
+  const created = await invoke(saveMd, { title: 'New', content: '# Create without confirm' })
+  assert.equal(created.value.action, 'create_markdown')
+
+  await assert.rejects(
+    saveMd.execute({ knowledge_id: 'doc-existing', content: '# Overwrite' }, { signal: AbortSignal.timeout(1000) }),
+    /requires explicit confirm: true/,
+  )
+  const updated = await invoke(saveMd, {
+    knowledge_id: 'doc-existing',
+    content: '# Overwrite confirmed',
+    confirm: true,
+  })
+  assert.equal(updated.value.action, 'update_markdown')
+
+  await assert.rejects(
+    reparse.execute({ knowledge_id: 'doc-existing' }, { signal: AbortSignal.timeout(1000) }),
+    /requires explicit confirm: true/,
+  )
+  const reparsed = await invoke(reparse, { knowledge_id: 'doc-existing', confirm: true })
+  assert.equal(reparsed.value.action, 'reparse_document')
+})
+
+test('all 20 tools validate outputs, enforce allow-lists, confirm flags, and KB delete confirm_name', async () => {
   const root = await mkdtemp(join(tmpdir(), 'weknora-tools-upload-'))
   try {
     const filePath = join(root, 'spec.md')
     await writeFile(filePath, '# Spec', 'utf8')
 
     const cfg = resolveConfig({
+      apiKey: 'sk-test',
       defaultKnowledgeBaseId: 'kb-allowed',
       allowedKnowledgeBaseIds: ['kb-allowed'],
       allowedUploadRoots: [root],
       pollIntervalMs: 5,
       pollTimeoutMs: 50,
       tools: ALL_20_TOOLS,
-    })
+    }, NO_ENV)
     const client = new WeknoraAdminClient(cfg, async (url, init) => {
       const reqUrl = new URL(String(url))
       const body = init.body && typeof init.body === 'string' ? JSON.parse(init.body) : undefined
@@ -320,6 +449,7 @@ test('apply registers tools into ctx.tools and honours toolPrefix and toggles', 
       },
     },
   }, {
+    apiKey: 'sk-test',
     toolPrefix: 'kb_write',
     tools: {
       listDocuments: false,
@@ -327,15 +457,8 @@ test('apply registers tools into ctx.tools and honours toolPrefix and toggles', 
       uploadFile: true,
       importUrl: false,
       saveMarkdown: false,
-      reparseDocument: false,
-      listTags: false,
-      createTag: false,
-      updateTag: false,
-      setDocumentTags: false,
       listChunks: false,
       getChunk: false,
-      updateChunk: false,
-      getKnowledgeBase: false,
     },
   })
   assert.deepEqual(registered, ['kb_write_upload_file'])

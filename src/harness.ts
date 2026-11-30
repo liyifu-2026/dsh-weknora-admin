@@ -27,6 +27,13 @@ export interface TextContentBlock {
 /** Execution context handed to a tool body. */
 export interface ToolRunContext {
   readonly signal: AbortSignal
+  readonly agent?: {
+    readonly session?: {
+      readonly header?: {
+        readonly cwd?: string
+      }
+    }
+  }
 }
 
 /** One registered model-facing tool. */
