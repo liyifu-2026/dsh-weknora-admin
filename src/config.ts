@@ -27,6 +27,14 @@ export interface ToolToggles {
   createKnowledgeBase?: boolean
   updateKnowledgeBase?: boolean
   deleteKnowledgeBase?: boolean
+  getDocumentStages?: boolean
+  chunkerPreview?: boolean
+  moveDocuments?: boolean
+  downloadDocuments?: boolean
+  faqRead?: boolean
+  faqWrite?: boolean
+  listFolders?: boolean
+  moveDocumentsToFolder?: boolean
 }
 
 /**
@@ -57,6 +65,14 @@ export const DEFAULT_TOOL_TOGGLES: Readonly<Required<ToolToggles>> = {
   createKnowledgeBase: false,
   updateKnowledgeBase: false,
   deleteKnowledgeBase: false,
+  getDocumentStages: false,
+  chunkerPreview: false,
+  moveDocuments: false,
+  downloadDocuments: false,
+  faqRead: false,
+  faqWrite: false,
+  listFolders: false,
+  moveDocumentsToFolder: false,
 }
 
 const KNOWN_TOOL_TOGGLE_KEYS = new Set<string>(Object.keys(DEFAULT_TOOL_TOGGLES))
@@ -180,6 +196,14 @@ export const Config = z.object({
     createKnowledgeBase: z.boolean().default(DEFAULT_TOOL_TOGGLES.createKnowledgeBase).description('创建知识库（默认关闭，需 manage_kbs 权限）'),
     updateKnowledgeBase: z.boolean().default(DEFAULT_TOOL_TOGGLES.updateKnowledgeBase).description('更新知识库设置（默认关闭，需 manage_kbs 权限）'),
     deleteKnowledgeBase: z.boolean().default(DEFAULT_TOOL_TOGGLES.deleteKnowledgeBase).description('高危删除：永久删除整个知识库（默认关闭，需精确匹配库名）'),
+    getDocumentStages: z.boolean().default(false).description('查看文档解析阶段和最近错误'),
+    chunkerPreview: z.boolean().default(false).description('预览样本文本的分块效果'),
+    moveDocuments: z.boolean().default(false).description('查看迁移目标和进度，跨库移动须经 DSH 人工批准'),
+    downloadDocuments: z.boolean().default(false).description('下载文档原件或同库 ZIP 到会话工作区'),
+    faqRead: z.boolean().default(false).description('查看、搜索和导出 FAQ'),
+    faqWrite: z.boolean().default(false).description('新增和导入 FAQ，批量写入、更新及删除须经 DSH 人工批准'),
+    listFolders: z.boolean().default(false).description('查看文档库文件夹树'),
+    moveDocumentsToFolder: z.boolean().default(false).description('在同一库内调整文档归类'),
   }).collapse().description('各工具启用开关（默认启用 9 个核心盘点/检索/入库/查看工具）'),
 })
 
@@ -444,6 +468,14 @@ export function resolveConfig(
       createKnowledgeBase: resolvedToggle('createKnowledgeBase'),
       updateKnowledgeBase: resolvedToggle('updateKnowledgeBase'),
       deleteKnowledgeBase: resolvedToggle('deleteKnowledgeBase'),
+      getDocumentStages: resolvedToggle('getDocumentStages'),
+      chunkerPreview: resolvedToggle('chunkerPreview'),
+      moveDocuments: resolvedToggle('moveDocuments'),
+      downloadDocuments: resolvedToggle('downloadDocuments'),
+      faqRead: resolvedToggle('faqRead'),
+      faqWrite: resolvedToggle('faqWrite'),
+      listFolders: resolvedToggle('listFolders'),
+      moveDocumentsToFolder: resolvedToggle('moveDocumentsToFolder'),
     },
   }
 

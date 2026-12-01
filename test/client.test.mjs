@@ -228,7 +228,7 @@ test('v0.2 document delete, tag update/delete, and KB lifecycle endpoints send e
     if (init.method === 'GET' && u.pathname === '/api/v1/knowledge-bases/kb-new') {
       return jsonResponse({ success: true, data: { id: 'kb-new', name: 'Wiki', type: 'wiki' } })
     }
-    if (init.method === 'PUT' && u.pathname === '/api/v1/knowledge-bases/kb-new') {
+    if (init.method === 'PATCH' && u.pathname === '/api/v1/knowledge-bases/kb-new') {
       return jsonResponse({ success: true, data: { id: 'kb-new', name: body.name ?? 'Renamed KB', type: 'wiki' } })
     }
     if (init.method === 'DELETE' && u.pathname === '/api/v1/knowledge-bases/kb-new') {
@@ -257,11 +257,24 @@ test('v0.2 document delete, tag update/delete, and KB lifecycle endpoints send e
 
   const patchedKb = await client.updateKnowledgeBase('kb-new', { name: 'Renamed KB' }, AbortSignal.timeout(1000))
   assert.equal(patchedKb.name, 'Renamed KB')
-  assert.equal(calls.at(-1).method, 'PUT')
-  assert.equal(calls.at(-1).body.name, 'Renamed KB')
+  assert.equal(calls.at(-1).method, 'PATCH')
+  assert.deepEqual(calls.at(-1).body, { name: 'Renamed KB' })
 
   await client.deleteKnowledgeBase('kb-new', AbortSignal.timeout(1000))
   assert.equal(calls.at(-1).method, 'DELETE')
+})
+
+test('KB update sends only requested nested fields and never falls back to PUT', async () => {
+  const calls = []
+  const client = new WeknoraAdminClient(config, async (_url, init) => {
+    calls.push({ method: init.method, body: JSON.parse(init.body) })
+    return jsonResponse({ message: 'route not found' }, 404)
+  })
+  await assert.rejects(
+    client.updateKnowledgeBase('kb-1', { description: '', chunkingConfig: { chunk_size: 512 } }, AbortSignal.timeout(1000)),
+    /PATCH is unavailable/,
+  )
+  assert.deepEqual(calls, [{ method: 'PATCH', body: { description: '', chunking_config: { chunk_size: 512 } } }])
 })
 
 test('API error redacts secret key and surfaces status and reason', async () => {

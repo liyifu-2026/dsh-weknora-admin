@@ -531,7 +531,7 @@ export function createExtraTools(
     const name = `${prefix}_update_knowledge_base`
     tools.push({
       name,
-      description: `Update settings of an existing WeKnora knowledge base (requires manage_kbs capability). Omitted fields keep their current values: the client reads the knowledge base first and sends a full PUT body, because the server exposes PUT only and requires "name".${scopeNote}`,
+      description: `Update explicit settings of an existing WeKnora knowledge base via PATCH (requires manage_kbs). Omitted fields keep their current values. Deployments without PATCH cannot use this tool.${scopeNote}`,
       parameters: {
         type: 'object',
         additionalProperties: false,

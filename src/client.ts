@@ -41,6 +41,7 @@ export interface KnowledgeRecord {
   summary_status?: string
   enable_status?: string
   file_name?: string
+  file_path?: string
   folder_path?: string
   file_type?: string
   file_size?: number
@@ -243,6 +244,34 @@ export interface SearchOptions {
   query: string
   knowledgeBaseIds?: string[] | undefined
   knowledgeIds?: string[] | undefined
+  tagIds?: string[] | undefined
+}
+
+export interface SearchResponse {
+  results: SearchResultRecord[]
+  rerank?: Record<string, unknown>
+}
+
+export interface TaskProgress {
+  status: string
+  [key: string]: unknown
+}
+
+export interface MoveProgress extends TaskProgress {
+  source_kb_id: string
+  target_kb_id: string
+  failed: number
+}
+
+export interface FaqEntryInput {
+  standard_question: string
+  answers: string[]
+  similar_questions?: string[]
+  negative_questions?: string[]
+  answer_strategy?: 'all' | 'random'
+  tag_id?: number
+  is_enabled?: boolean
+  is_recommended?: boolean
 }
 
 export interface SetDocumentTagsPayload {
@@ -274,6 +303,7 @@ interface Envelope<T> {
   page_size?: number
   summary_status?: string
   description?: string
+  meta?: { rerank?: Record<string, unknown> }
 }
 
 interface NestedPage<T> {
@@ -862,6 +892,10 @@ export class WeknoraAdminClient {
 
   /** `POST /knowledge-search` */
   async search(opts: SearchOptions, signal: AbortSignal): Promise<SearchResultRecord[]> {
+    return (await this.searchWithMeta(opts, signal)).results
+  }
+
+  async searchWithMeta(opts: SearchOptions, signal: AbortSignal): Promise<SearchResponse> {
     const payload: Record<string, unknown> = { query: opts.query }
     if (opts.knowledgeBaseIds && opts.knowledgeBaseIds.length > 0) {
       payload['knowledge_base_ids'] = opts.knowledgeBaseIds
@@ -869,13 +903,33 @@ export class WeknoraAdminClient {
     if (opts.knowledgeIds && opts.knowledgeIds.length > 0) {
       payload['knowledge_ids'] = opts.knowledgeIds
     }
+    const tagIds = opts.tagIds ?? []
+    if (opts.tagIds !== undefined) {
+      if (tagIds.length === 0 || opts.knowledgeBaseIds?.length !== 1 || opts.knowledgeIds?.length) {
+        throw new Error('Tag search requires non-empty tag_ids and exactly one knowledge base, without knowledge_ids')
+      }
+      payload['tag_ids'] = tagIds
+    }
     const { envelope } = await this.request<SearchResultRecord[]>(
       'POST',
       '/knowledge-search',
       { json: payload },
       signal,
     )
-    return Array.isArray(envelope.data) ? envelope.data : []
+    const results = Array.isArray(envelope.data) ? envelope.data : []
+    if (tagIds.length > 0) {
+      // Older deployments can ignore unknown request fields. Verify the scope before exposing any hits.
+      const ids = [...new Set(results.map(hit => hit.knowledge_id))]
+      for (const id of ids) {
+        if (!id) throw new WeknoraApiError('Tag search returned a hit without a document ID')
+        const doc = await this.getDocument(id, signal)
+        if (doc.id !== id || doc.knowledge_base_id !== opts.knowledgeBaseIds?.[0]
+          || !doc.tags?.some(tag => tagIds.includes(tag.id))) {
+          throw new WeknoraApiError('Tag search returned a document outside the requested scope. Check server support for tag_ids.')
+        }
+      }
+    }
+    return envelope.meta?.rerank ? { results, rerank: envelope.meta.rerank } : { results }
   }
 
   /** `GET /knowledge-bases/:id` */
@@ -916,58 +970,27 @@ export class WeknoraAdminClient {
     return envelope.data
   }
 
-  /**
-   * `PUT /knowledge-bases/:id`
-   *
-   * WeKnora registers PUT only — there is no PATCH route on knowledge-bases, so
-   * a PATCH always 404s. `name` is also a required field of the update body,
-   * which makes this endpoint a full replace rather than a patch: read the
-   * current record and merge the caller's fields over it, otherwise a partial
-   * body is rejected (400) or silently clears fields.
-   *
-   * Two body shapes are emitted because the server generations disagree about
-   * where settings live: 0.9.x reads `config.{chunking_config, embedding_model_id,
-   * summary_model_id}`, older builds read the same keys at the top level. Both
-   * carry identical values and Go ignores unknown keys, so either server applies
-   * the same change.
-   */
+  /** Update only explicitly supplied fields through the partial-update API. */
   async updateKnowledgeBase(
     kbId: string,
     opts: PatchKnowledgeBaseOptions,
     signal: AbortSignal,
   ): Promise<KnowledgeBaseRecord> {
-    const current = await this.getKnowledgeBase(kbId, signal)
-
-    const name = opts.name ?? current.name
-    if (!name) {
-      throw new WeknoraApiError(`PUT /knowledge-bases/${kbId}: current knowledge base has no name to merge`)
+    const pathName = `/knowledge-bases/${encodeURIComponent(kbId)}`
+    try {
+      return await this.requestData<KnowledgeBaseRecord>('PATCH', pathName, { json: {
+        name: opts.name,
+        description: opts.description,
+        embedding_model_id: opts.embeddingModelId,
+        summary_model_id: opts.summaryModelId,
+        chunking_config: opts.chunkingConfig,
+      } }, signal)
+    } catch (error) {
+      if (error instanceof WeknoraApiError && (error.status === 404 || error.status === 405)) {
+        throw new WeknoraApiError(`Knowledge base PATCH is unavailable for this target or deployment: ${error.message}`, error.status, error.code)
+      }
+      throw error
     }
-    const description = opts.description ?? current.description ?? ''
-    const embeddingModelId = opts.embeddingModelId ?? current.embedding_model_id
-    const summaryModelId = opts.summaryModelId ?? current.summary_model_id
-    const chunkingConfig = opts.chunkingConfig ?? current.chunking_config
-
-    const config: Record<string, unknown> = {}
-    if (chunkingConfig !== undefined) config['chunking_config'] = chunkingConfig
-    if (embeddingModelId !== undefined) config['embedding_model_id'] = embeddingModelId
-    if (summaryModelId !== undefined) config['summary_model_id'] = summaryModelId
-
-    const payload: Record<string, unknown> = { name, description }
-    if (Object.keys(config).length > 0) payload['config'] = config
-    if (embeddingModelId !== undefined) payload['embedding_model_id'] = embeddingModelId
-    if (summaryModelId !== undefined) payload['summary_model_id'] = summaryModelId
-    if (chunkingConfig !== undefined) payload['chunking_config'] = chunkingConfig
-
-    const { envelope } = await this.request<KnowledgeBaseRecord>(
-      'PUT',
-      `/knowledge-bases/${encodeURIComponent(kbId)}`,
-      { json: payload },
-      signal,
-    )
-    if (!envelope.data || typeof envelope.data !== 'object') {
-      throw new WeknoraApiError(`PUT /knowledge-bases/${kbId} returned no payload`)
-    }
-    return envelope.data
   }
 
   /** @deprecated Use {@link updateKnowledgeBase}; kept for callers written against the old name. */
@@ -977,6 +1000,169 @@ export class WeknoraAdminClient {
     signal: AbortSignal,
   ): Promise<KnowledgeBaseRecord> {
     return this.updateKnowledgeBase(kbId, opts, signal)
+  }
+
+  private async requestData<T>(
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH',
+    pathName: string,
+    options: { query?: Record<string, QueryValue>, json?: unknown },
+    signal: AbortSignal,
+  ): Promise<T> {
+    const { envelope } = await this.request<T>(method, pathName, options, signal)
+    if (envelope.data === undefined || envelope.data === null) {
+      throw new WeknoraApiError(`${method} ${pathName} returned no payload`)
+    }
+    return envelope.data
+  }
+
+  getDocumentStages(id: string, attempt: number | undefined, signal: AbortSignal) {
+    return this.requestData<Record<string, unknown>>(
+      'GET', `/knowledge/${encodeURIComponent(id)}/stages`, { query: { attempt } }, signal,
+    )
+  }
+
+  previewChunks(sample: string, config: ChunkingConfigInput, signal: AbortSignal) {
+    return this.requestData<Record<string, unknown>>(
+      'POST', '/chunker/preview', { json: { text: sample, chunking_config: config } }, signal,
+    )
+  }
+
+  listMoveTargets(sourceId: string, signal: AbortSignal) {
+    return this.requestData<KnowledgeBaseRecord[]>(
+      'GET', `/knowledge-bases/${encodeURIComponent(sourceId)}/move-targets`, {}, signal,
+    )
+  }
+
+  submitMove(sourceId: string, targetId: string, ids: string[], signal: AbortSignal) {
+    return this.requestData<{ task_id: string }>('POST', '/knowledge/move', { json: {
+      source_kb_id: sourceId,
+      target_kb_id: targetId,
+      knowledge_ids: ids,
+      mode: 'reuse_vectors',
+    } }, signal)
+  }
+
+  getMoveProgress(taskId: string, signal: AbortSignal) {
+    return this.requestData<MoveProgress>('GET', `/knowledge/move/progress/${encodeURIComponent(taskId)}`, {}, signal)
+  }
+
+  async waitForTask<T extends TaskProgress>(
+    getProgress: (signal: AbortSignal) => Promise<T>,
+    signal: AbortSignal,
+  ): Promise<T | undefined> {
+    const pollSignal = deadline(signal, this.config.pollTimeoutMs)
+    let progress: T | undefined
+    try {
+      while (!pollSignal.aborted) {
+        progress = await getProgress(pollSignal)
+        if (progress.status === 'completed' || progress.status === 'failed') return progress
+        await sleep(this.config.pollIntervalMs, pollSignal)
+      }
+    } catch (error) {
+      if (!pollSignal.aborted || signal.aborted) throw error
+    }
+    signal.throwIfAborted()
+    return progress
+  }
+
+  listFolders(kbId: string, signal: AbortSignal) {
+    return this.requestData<Record<string, unknown>>(
+      'GET', `/knowledge-bases/${encodeURIComponent(kbId)}/knowledge/folders`, {}, signal,
+    )
+  }
+
+  async moveDocumentsToFolder(kbId: string, ids: string[], folder: string, signal: AbortSignal): Promise<void> {
+    await this.request<unknown>('POST', '/knowledge/folder', { json: {
+      kb_id: kbId,
+      knowledge_ids: ids,
+      folder_path: folder,
+    } }, signal)
+  }
+
+  listFaqEntries(kbId: string, query: Record<string, QueryValue>, signal: AbortSignal) {
+    return this.requestData<Record<string, unknown>>(
+      'GET', `/knowledge-bases/${encodeURIComponent(kbId)}/faq/entries`, { query }, signal,
+    )
+  }
+
+  getFaqEntry(kbId: string, entryId: number, signal: AbortSignal) {
+    return this.requestData<Record<string, unknown>>(
+      'GET', `/knowledge-bases/${encodeURIComponent(kbId)}/faq/entries/${entryId}`, {}, signal,
+    )
+  }
+
+  searchFaq(kbId: string, query: string, count: number, signal: AbortSignal) {
+    return this.requestData<Record<string, unknown>[]>(
+      'POST', `/knowledge-bases/${encodeURIComponent(kbId)}/faq/search`,
+      { json: { query_text: query, match_count: count } }, signal,
+    )
+  }
+
+  createFaqEntry(kbId: string, entry: FaqEntryInput, signal: AbortSignal) {
+    return this.requestData<Record<string, unknown>>(
+      'POST', `/knowledge-bases/${encodeURIComponent(kbId)}/faq/entry`, { json: entry }, signal,
+    )
+  }
+
+  updateFaqEntry(kbId: string, entryId: number, entry: FaqEntryInput, signal: AbortSignal) {
+    return this.requestData<Record<string, unknown>>(
+      'PUT', `/knowledge-bases/${encodeURIComponent(kbId)}/faq/entries/${entryId}`, { json: entry }, signal,
+    )
+  }
+
+  async deleteFaqEntry(kbId: string, entryId: number, signal: AbortSignal): Promise<void> {
+    await this.request<unknown>('DELETE', `/knowledge-bases/${encodeURIComponent(kbId)}/faq/entries`, {
+      json: { ids: [entryId] },
+    }, signal)
+  }
+
+  submitFaqImport(kbId: string, entries: FaqEntryInput[], dryRun: boolean, signal: AbortSignal) {
+    return this.requestData<{ task_id: string }>(
+      'POST', `/knowledge-bases/${encodeURIComponent(kbId)}/faq/entries`,
+      { json: { mode: 'append', dry_run: dryRun, entries } }, signal,
+    )
+  }
+
+  getFaqImportProgress(taskId: string, signal: AbortSignal) {
+    return this.requestData<TaskProgress & { kb_id: string }>(
+      'GET', `/faq/import/progress/${encodeURIComponent(taskId)}`, {}, signal,
+    )
+  }
+
+  openDocument(id: string, signal: AbortSignal) {
+    return this.openFile('GET', `/knowledge/${encodeURIComponent(id)}/download`, signal)
+  }
+
+  openDocumentsArchive(kbId: string, ids: string[], signal: AbortSignal) {
+    return this.openFile('POST', `/knowledge-bases/${encodeURIComponent(kbId)}/knowledge/batch-download`, signal, {
+      json: { ids },
+    })
+  }
+
+  openFaqExport(kbId: string, format: 'csv' | 'json', signal: AbortSignal) {
+    return this.openFile('GET', `/knowledge-bases/${encodeURIComponent(kbId)}/faq/entries/export`, signal, {
+      query: { format },
+    })
+  }
+
+  private async openFile(
+    method: 'GET' | 'POST',
+    pathName: string,
+    signal: AbortSignal,
+    options: { query?: Record<string, QueryValue>, json?: unknown } = {},
+  ): Promise<Response> {
+    const response = await this.fetchImpl(this.url(pathName, options.query), {
+      method,
+      headers: this.authHeaders({ Accept: '*/*', 'Content-Type': 'application/json' }),
+      ...(options.json !== undefined ? { body: JSON.stringify(options.json) } : {}),
+      redirect: 'error',
+      signal: deadline(signal, this.config.uploadTimeoutMs),
+    })
+    if (!response.ok) {
+      const body = await response.text()
+      throw new WeknoraApiError(`${method} ${pathName} returned HTTP ${response.status}: ${reasonOf(body, parseEnvelope(body))}`, response.status)
+    }
+    return response
   }
 
   /** `DELETE /knowledge-bases/:id` */

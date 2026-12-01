@@ -52,6 +52,16 @@ async function resolveRoot(root: string): Promise<string> {
   }
 }
 
+/** A download may only write to an existing directory inside the active workspace. */
+export async function resolveDownloadDirectory(inputPath: string, sessionCwd?: string): Promise<string> {
+  const root = await realpath(sessionCwd || process.cwd())
+  const directory = await realpath(path.resolve(root, inputPath))
+  if (!isWithinRoot(root, directory) || !(await stat(directory)).isDirectory()) {
+    throw new Error('dir must be an existing directory inside the current workspace')
+  }
+  return directory
+}
+
 /**
  * Resolve a local upload path, checking that it exists, is a regular file within
  * `maxUploadBytes`, and stays inside `allowedUploadRoots` (or `sessionCwd`, or

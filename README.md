@@ -118,7 +118,7 @@ export WEKNORA_ADMIN_TOOLS_JSON='{"updateChunk":true}' # 精细覆盖单个开�
       saveMarkdown: true
       listChunks: true
       getChunk: true
-      # 默认关闭（13 个按需开启工具）
+      # 默认关闭，按需开启
       reparseDocument: false
       listTags: false
       createTag: false
@@ -132,18 +132,26 @@ export WEKNORA_ADMIN_TOOLS_JSON='{"updateChunk":true}' # 精细覆盖单个开�
       createKnowledgeBase: false
       updateKnowledgeBase: false
       deleteKnowledgeBase: false
+      getDocumentStages: false
+      chunkerPreview: false
+      moveDocuments: false
+      downloadDocuments: false
+      faqRead: false
+      faqWrite: false
+      listFolders: false
+      moveDocumentsToFolder: false
 ```
 
-## 工具清单（22 个）
+## 工具清单
 
-为控制每轮对话的系统上下文 token 开销并减少误操作，v0.5 默认仅注册 **9 个高频核心工具**（新增 `list_knowledge_bases` 与只读 `search` 形成运维闭环，不引入 `ask` 流式对话以保持轻量），其余 **13 个**标签、运维改写与高危删除/建删库工具默认关闭，可按需在设置表单、`cordis.patch.yml` 或环境变量开启。
+默认注册 **9 个核心工具**，其余按需在设置表单、`cordis.patch.yml` 或 `WEKNORA_ADMIN_TOOLS_JSON` 开启。
 
 ### 默认开启（9 个核心工具）
 
 | 工具 | WeKnora 接口 | 说明 |
 |---|---|---|
 | `weknora_admin_list_knowledge_bases` | `GET /knowledge-bases` | 列出当前凭据可见的知识库 ID、类型、分块参数、模型与计数（受 `allowedKnowledgeBaseIds` 过滤） |
-| `weknora_admin_search` | `POST /knowledge-search` | 混合检索知识库并返回片段原文、得分与 `knowledge_id` / `chunk_id`，用于治理后即时验收召回效果 |
+| `weknora_admin_search` | `POST /knowledge-search` | 返回检索片段、得分和服务端提供的 `meta.rerank`。用 `tag_ids` 按 OR 匹配文档标签时，显式传一个 `knowledge_base_ids`，省略 `knowledge_ids`。 |
 | `weknora_admin_list_documents` | `GET /knowledge-bases/:id/knowledge` | 列出知识库下文档，支持按 `parse_status`、`tag_ids`、`keyword`、`folder_path` 筛选 |
 | `weknora_admin_get_document` | `GET /knowledge/:id` | 查询文档元数据与解析进度，支持 `wait: true` 轮询至终态 |
 | `weknora_admin_upload_file` | `POST /knowledge-bases/:id/knowledge/file` | 上传本地文件（校验 `allowedUploadRoots`/会话工作区 与 `maxUploadBytes`），409 重复返回已有文档 |
@@ -152,7 +160,7 @@ export WEKNORA_ADMIN_TOOLS_JSON='{"updateChunk":true}' # 精细覆盖单个开�
 | `weknora_admin_list_chunks` | `GET /chunks/:knowledge_id` | 列出文档的分块、修订号与启用状态 |
 | `weknora_admin_get_chunk` | `GET /chunks/by-id/:id` | 读取单个分块完整内容与 `content_revision` |
 
-### 默认关闭（13 个按需开启工具）
+### 按需开启的维护工具
 
 | 工具 | WeKnora 接口 | 风险 / 确认要求 | 说明 |
 |---|---|---|---|
@@ -167,8 +175,23 @@ export WEKNORA_ADMIN_TOOLS_JSON='{"updateChunk":true}' # 精细覆盖单个开�
 | `weknora_admin_delete_chunk` | `DELETE /chunks/:knowledge_id/:id` | `DESTRUCTIVE` + `confirm: true` | 删除单个分块 |
 | `weknora_admin_delete_tag` | `DELETE /knowledge-bases/:id/tags/:tag_id` | `DESTRUCTIVE` + `confirm: true` | 仅删除无引用的标签 |
 | `weknora_admin_create_knowledge_base` | `POST /knowledge-bases` | 需 `manage_kbs` | 新建文档 / FAQ / Wiki 知识库 |
-| `weknora_admin_update_knowledge_base` | `PUT /knowledge-bases/:id` | 需 `manage_kbs` | 更新知识库名称、描述、摘要模型或分块配置 |
+| `weknora_admin_update_knowledge_base` | `PATCH /knowledge-bases/:id` | 需 `manage_kbs` | 仅更新请求提交的字段。旧服务端缺少 `PATCH` 时报告兼容性错误。 |
 | `weknora_admin_delete_knowledge_base` | `DELETE /knowledge-bases/:id` | `DESTRUCTIVE` + 精确 `confirm_name` | 永久删除整库，禁止回退默认库且必须显式传 `knowledge_base_id` |
+
+### 诊断、迁移、下载和 FAQ
+
+下表使用工具短名。各项需要部署支持相应 API。
+
+| 配置项 | 工具 | 操作说明 |
+|---|---|---|
+| `getDocumentStages` | `get_document_stages` | 只读查看解析阶段、错误和历史尝试。 |
+| `chunkerPreview` | `chunker_preview` | 用文本样本预览分块，支持策略和父子分块选项。分隔符按原值发送。 |
+| `moveDocuments` | `list_move_targets`、`move_documents`、`get_move_progress` | 移动须经 DSH 单次人工批准，仅复用向量。提交后保留任务 ID，结束后按原文档 ID 核验归属。再次查询时可附原 `knowledge_ids`。 |
+| `downloadDocuments` | `download_document`、`download_documents` | 下载至会话工作区中的现有目录，重名时停止。批量同库 1～200 篇，原件合计最多 512 MiB，分别返回下载和无原件的文档 ID。 |
+| `faqRead` | `list_faq_entries`、`get_faq_entry`、`search_faq`、`export_faq_entries` | 查阅 FAQ 和导出到工作区。 |
+| `faqWrite` | `create_faq_entry`、`update_faq_entry`、`delete_faq_entry`、`import_faq_entries` | 单条新增直接执行。更新、删除和正式批量追加须经 DSH 人工批准。批量导入默认只校验，支持查看进度。 |
+| `faqRead` 或 `faqWrite` | `get_faq_import_progress` | 查看校验或导入任务的进度和诊断。 |
+| `listFolders` / `moveDocumentsToFolder` | `list_folders` / `move_documents_to_folder` | 查看目录树或调整文档在同库内的归类。 |
 
 ## 安全护栏
 

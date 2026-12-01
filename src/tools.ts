@@ -31,6 +31,8 @@ import {
   type KnowledgeBaseSummary,
 } from './tools-common.ts'
 import { createExtraTools } from './tools-extra.ts'
+import { createOperationTools } from './tools-operations.ts'
+import { createFaqTools } from './tools-faq.ts'
 
 export interface ToolAnnotations {
   readOnlyHint: boolean
@@ -69,6 +71,15 @@ const READ_ONLY_SUFFIXES = new Set([
   'list_chunks',
   'get_chunk',
   'get_knowledge_base',
+  'get_document_stages',
+  'chunker_preview',
+  'list_move_targets',
+  'get_move_progress',
+  'list_folders',
+  'list_faq_entries',
+  'get_faq_entry',
+  'search_faq',
+  'get_faq_import_progress',
 ])
 
 const DESTRUCTIVE_SUFFIXES = new Set([
@@ -77,6 +88,10 @@ const DESTRUCTIVE_SUFFIXES = new Set([
   'delete_chunk',
   'delete_tag',
   'delete_knowledge_base',
+  'move_documents',
+  'update_faq_entry',
+  'delete_faq_entry',
+  'import_faq_entries',
 ])
 
 const IDEMPOTENT_WRITE_SUFFIXES = new Set([
@@ -84,6 +99,17 @@ const IDEMPOTENT_WRITE_SUFFIXES = new Set([
   'update_tag',
   'update_chunk',
   'update_knowledge_base',
+  'move_documents_to_folder',
+])
+
+/**
+ * Tools that only write a local file: they never change the knowledge base, but
+ * the write itself is not idempotent (a colliding name fails instead).
+ */
+const LOCAL_WRITE_SUFFIXES = new Set([
+  'download_document',
+  'download_documents',
+  'export_faq_entries',
 ])
 
 /** Return MCP tool behavioral annotations for a registered tool name. */
@@ -95,6 +121,9 @@ export function getToolAnnotations(toolName: string, toolPrefix: string): ToolAn
   }
   if (DESTRUCTIVE_SUFFIXES.has(suffix)) {
     return { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true }
+  }
+  if (LOCAL_WRITE_SUFFIXES.has(suffix)) {
+    return { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
   }
   return {
     readOnlyHint: false,
@@ -225,7 +254,8 @@ export function createTools(
         properties: {
           query: { type: 'string', description: 'Natural-language query or exact term to search.' },
           knowledge_base_ids: { ...STRING_ARRAY, description: 'Optional KB IDs to search (defaults to defaultKnowledgeBaseId, allowedKnowledgeBaseIds, or all visible KBs).' },
-          knowledge_ids: { ...STRING_ARRAY, description: 'Optional document IDs to restrict search to.' },
+          knowledge_ids: { ...STRING_ARRAY, description: 'Search only these documents when no KB IDs are passed. KB and document scopes are combined as a union.' },
+          tag_ids: { ...STRING_ARRAY, description: 'Match any of these document tags. Requires exactly one explicit knowledge_base_ids entry and no knowledge_ids.' },
           max_results: { type: 'integer', description: 'Maximum hits to return (default 8, max 20).' },
           max_chunk_chars: { type: 'integer', description: 'Maximum characters per passage (default 1200, max 4000).' },
         },
@@ -238,6 +268,8 @@ export function createTools(
           properties: {
             query: { type: 'string' },
             knowledge_base_ids: STRING_ARRAY,
+            tag_ids: STRING_ARRAY,
+            meta: { type: 'object', properties: { rerank: { type: 'object', additionalProperties: true } } },
             count: { type: 'integer' },
             results: {
               type: 'array',
@@ -260,18 +292,23 @@ export function createTools(
           },
         },
         render(_args, raw) {
-          const val = raw as { query: string, knowledge_base_ids: string[], count: number, results: SearchHitSummary[] }
-          const scopeLabel = val.knowledge_base_ids.length > 0
+          const val = raw as {
+            query: string, knowledge_base_ids: string[], tag_ids?: string[], count: number,
+            results: SearchHitSummary[], meta?: { rerank: Record<string, unknown> },
+          }
+          const range = val.knowledge_base_ids.length > 0
             ? val.knowledge_base_ids.join(', ')
             : 'document filter'
+          const scopeLabel = val.tag_ids ? `${range}; tags (OR): ${val.tag_ids.join(', ')}` : range
+          const diagnostics = val.meta ? `\nRerank: ${JSON.stringify(val.meta.rerank)}` : ''
           if (val.count === 0) {
-            return text(`No passages matched "${val.query}" (searched: ${scopeLabel}).`)
+            return text(`No passages matched "${val.query}" (searched: ${scopeLabel}).${diagnostics}`)
           }
           const blocks = val.results.map(hit =>
             `[${hit.rank}] ${hit.document} · score ${hit.score.toFixed(3)} · chunk #${hit.chunk_index} · knowledge_id: ${hit.knowledge_id} · chunk_id: ${hit.chunk_id}\n`
             + `${hit.content}${hit.truncated ? '\n(passage truncated)' : ''}`,
           )
-          return text(`${val.count} passage(s) for "${val.query}" (searched: ${scopeLabel}):\n\n${blocks.join('\n\n')}`)
+          return text(`${val.count} passage(s) for "${val.query}" (searched: ${scopeLabel}):${diagnostics}\n\n${blocks.join('\n\n')}`)
         },
       },
       isConcurrencySafe: () => true,
@@ -282,6 +319,11 @@ export function createTools(
           assertKnowledgeBaseAllowed(kbId, config)
         }
         const knowledgeIds = [...new Set(optionalStringArray(args, 'knowledge_ids', name) ?? [])]
+        const tags = optionalStringArray(args, 'tag_ids', name)
+        const tagIds = tags === undefined ? undefined : [...new Set(tags)]
+        if (tagIds !== undefined && (tagIds.length === 0 || requestedKbIds.length !== 1 || knowledgeIds.length > 0)) {
+          throw new Error(`${name}: tag_ids requires a non-empty list, one explicit knowledge_base_ids entry, and no knowledge_ids`)
+        }
         if (knowledgeIds.length > 0 && config.allowedKnowledgeBaseIds.length > 0) {
           const docs = await Promise.all(knowledgeIds.map(id => client.getDocument(id, exec.signal)))
           for (const doc of docs) {
@@ -307,7 +349,7 @@ export function createTools(
 
         const maxResults = optionalPositiveInt(args, 'max_results', 8, 20)
         const maxChunkChars = optionalPositiveInt(args, 'max_chunk_chars', 1200, 4000)
-        const hits = await client.search({ query, knowledgeBaseIds, knowledgeIds }, exec.signal)
+        const { results: hits, rerank } = await client.searchWithMeta({ query, knowledgeBaseIds, knowledgeIds, tagIds }, exec.signal)
         const results: SearchHitSummary[] = hits.slice(0, maxResults).map((hit, idx) => {
           const clipped = clipText(typeof hit.content === 'string' ? hit.content : '', maxChunkChars)
           return {
@@ -324,6 +366,8 @@ export function createTools(
         return {
           query,
           knowledge_base_ids: knowledgeBaseIds,
+          ...(tagIds !== undefined ? { tag_ids: tagIds } : {}),
+          ...(rerank !== undefined ? { meta: { rerank } } : {}),
           count: results.length,
           results,
         }
@@ -916,5 +960,7 @@ export function createTools(
   }
 
   tools.push(...createExtraTools(client, config, scopeNote, requestApproval))
+  tools.push(...createOperationTools(client, config, requestApproval))
+  tools.push(...createFaqTools(client, config, requestApproval))
   return tools
 }

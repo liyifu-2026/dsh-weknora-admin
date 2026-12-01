@@ -38,7 +38,7 @@ test('missing apiKey fails at load time unless provided by config or env fallbac
   assert.equal(explicitOverridesEnv.apiKey, 'sk-explicit')
 })
 
-test('minimal config resolves to v0.5 defaults: 9 core tools enabled, 13 opt-in tools disabled', () => {
+test('minimal config keeps 9 core tools enabled and all opt-in switches disabled', () => {
   const resolved = resolveConfig({ apiKey: 'sk-test' }, NO_ENV)
   assert.equal(resolved.baseUrl, 'http://localhost:8080/api/v1')
   assert.equal(resolved.apiKey, 'sk-test')
@@ -79,9 +79,17 @@ test('minimal config resolves to v0.5 defaults: 9 core tools enabled, 13 opt-in 
     'createKnowledgeBase',
     'updateKnowledgeBase',
     'deleteKnowledgeBase',
+    'getDocumentStages',
+    'chunkerPreview',
+    'moveDocuments',
+    'downloadDocuments',
+    'faqRead',
+    'faqWrite',
+    'listFolders',
+    'moveDocumentsToFolder',
   ]
 
-  assert.equal(Object.keys(DEFAULT_TOOL_TOGGLES).length, 22)
+  assert.equal(Object.keys(DEFAULT_TOOL_TOGGLES).length, 30)
   for (const key of defaultOn) {
     assert.equal(resolved.tools[key], true, `${key} should default to true`)
   }

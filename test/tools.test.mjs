@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WeknoraAdminClient, apply, createTools, getToolAnnotations, resolveConfig } from '../dist/index.js'
@@ -26,7 +26,7 @@ async function invoke(tool, args, execExtra = {}) {
   return { value, text: blocks.map(b => b.text).join('\n') }
 }
 
-const ALL_22_TOOLS = {
+const ALL_TOOLS = {
   listKnowledgeBases: true,
   search: true,
   listDocuments: true,
@@ -49,9 +49,17 @@ const ALL_22_TOOLS = {
   createKnowledgeBase: true,
   updateKnowledgeBase: true,
   deleteKnowledgeBase: true,
+  getDocumentStages: true,
+  chunkerPreview: true,
+  moveDocuments: true,
+  downloadDocuments: true,
+  listFolders: true,
+  moveDocumentsToFolder: true,
+  faqRead: true,
+  faqWrite: true,
 }
 
-test('default config registers 9 core tools; full opt-in registers all 22 within DSH schema subset', () => {
+test('default config registers 9 core tools; full opt-in registers all 40 within DSH schema subset', () => {
   const defaultCfg = resolveConfig({ apiKey: 'sk-test' }, NO_ENV)
   const defaultTools = createTools(new WeknoraAdminClient(defaultCfg), defaultCfg)
   assert.deepEqual(
@@ -69,9 +77,9 @@ test('default config registers 9 core tools; full opt-in registers all 22 within
     ],
   )
 
-  const fullCfg = resolveConfig({ apiKey: 'sk-test', tools: ALL_22_TOOLS }, NO_ENV)
+  const fullCfg = resolveConfig({ apiKey: 'sk-test', tools: ALL_TOOLS }, NO_ENV)
   const allTools = createTools(new WeknoraAdminClient(fullCfg), fullCfg)
-  assert.equal(allTools.length, 22)
+  assert.equal(allTools.length, 40)
   for (const tool of allTools) {
     assertSupportedSchema(tool.parameters, `${tool.name}.parameters`)
     assertSupportedSchema(tool.output.schema, `${tool.name}.output`)
@@ -79,7 +87,7 @@ test('default config registers 9 core tools; full opt-in registers all 22 within
 })
 
 test('read/write concurrency safety and MCP tool annotations match tool semantics (including reparse)', () => {
-  const cfg = resolveConfig({ apiKey: 'sk-test', tools: ALL_22_TOOLS }, NO_ENV)
+  const cfg = resolveConfig({ apiKey: 'sk-test', tools: ALL_TOOLS }, NO_ENV)
   const tools = new Map(createTools(new WeknoraAdminClient(cfg), cfg).map(t => [t.name, t]))
 
   for (const readName of [
@@ -400,7 +408,7 @@ test('document changes require one DSH approval each, while Markdown creation is
   assert.equal(approvals.length, 9)
 })
 
-test('all 22 tools validate outputs, enforce allow-lists, confirm flags, and KB delete confirm_name', async () => {
+test('core tool outputs, allow-lists, confirm flags, and KB delete confirm_name', async () => {
   const root = await mkdtemp(join(tmpdir(), 'weknora-tools-upload-'))
   try {
     const filePath = join(root, 'spec.md')
@@ -413,7 +421,7 @@ test('all 22 tools validate outputs, enforce allow-lists, confirm flags, and KB 
       allowedUploadRoots: [root],
       pollIntervalMs: 5,
       pollTimeoutMs: 50,
-      tools: ALL_22_TOOLS,
+      tools: ALL_TOOLS,
     }, NO_ENV)
     const client = new WeknoraAdminClient(cfg, async (url, init) => {
       const reqUrl = new URL(String(url))
@@ -485,7 +493,7 @@ test('all 22 tools validate outputs, enforce allow-lists, confirm flags, and KB 
       if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-allowed' && init.method === 'GET') {
         return jsonResponse({ success: true, data: { id: 'kb-allowed', name: 'Allowed KB', type: 'document' } })
       }
-      if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-allowed' && init.method === 'PUT') {
+      if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-allowed' && init.method === 'PATCH') {
         return jsonResponse({ success: true, data: { id: 'kb-allowed', name: body.name ?? 'Allowed KB', type: 'document' } })
       }
       if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-allowed' && init.method === 'DELETE') {
@@ -719,4 +727,289 @@ test('list_knowledge_bases, get_knowledge_base, and search render settings, obey
   assert.deepEqual(openBodies[0]?.knowledge_base_ids, ['kb-a', 'kb-b'])
   assert.equal(emptySearch.value.count, 0)
   assert.match(emptySearch.text, /No passages matched/)
+})
+
+test('search tag_ids is only accepted with exactly one explicit knowledge base and no knowledge_ids', async () => {
+  const cfg = resolveConfig({ apiKey: 'sk-test', tools: { search: true } }, NO_ENV)
+  const client = new WeknoraAdminClient(cfg, async () => jsonResponse({ success: true, data: [] }))
+  const search = new Map(createTools(client, cfg).map(t => [t.name, t])).get('weknora_admin_search')
+  const exec = { signal: AbortSignal.timeout(2000) }
+
+  await assert.rejects(search.execute({ query: 'x', tag_ids: ['tag-1'] }, exec), /tag_ids requires/)
+  await assert.rejects(
+    search.execute({ query: 'x', knowledge_base_ids: ['kb-1'], knowledge_ids: ['doc-1'], tag_ids: ['tag-1'] }, exec),
+    /tag_ids requires/,
+  )
+  await assert.rejects(search.execute({ query: 'x', knowledge_base_ids: ['kb-1', 'kb-2'], tag_ids: ['tag-1'] }, exec), /tag_ids requires/)
+})
+
+test('move_documents refuses to run without an interactive DSH approval', async () => {
+  const cfg = resolveConfig({
+    apiKey: 'sk-test',
+    tools: { moveDocuments: true },
+  }, NO_ENV)
+  const client = new WeknoraAdminClient(cfg, async (url, init) => {
+    const reqUrl = new URL(String(url))
+    if (init.method === 'GET' && reqUrl.pathname === '/api/v1/knowledge/doc-1') {
+      return jsonResponse({ success: true, data: { id: 'doc-1', knowledge_base_id: 'kb-1', title: 'A', updated_at: 't1' } })
+    }
+    if (init.method === 'GET' && reqUrl.pathname === '/api/v1/knowledge-bases/kb-1/move-targets') {
+      return jsonResponse({ success: true, data: [{ id: 'kb-2', name: 'B', type: 'document' }] })
+    }
+    if (init.method === 'GET' && reqUrl.pathname === '/api/v1/knowledge-bases/kb-1') {
+      return jsonResponse({ success: true, data: { id: 'kb-1', name: 'A' } })
+    }
+    throw new Error(`Unhandled route: ${init.method} ${reqUrl.pathname}`)
+  })
+  const move = new Map(createTools(client, cfg).map(t => [t.name, t])).get('weknora_admin_move_documents')
+
+  await assert.rejects(
+    move.execute({ knowledge_ids: ['doc-1'], target_knowledge_base_id: 'kb-2' }, { ...APPROVAL_CONTEXT, signal: AbortSignal.timeout(2000) }),
+    /requires an interactive DSH approval/,
+  )
+})
+
+test('move_documents rejects a target knowledge base that is not a valid move target', async () => {
+  const cfg = resolveConfig({ apiKey: 'sk-test', tools: { moveDocuments: true } }, NO_ENV)
+  const client = new WeknoraAdminClient(cfg, async (url, init) => {
+    const reqUrl = new URL(String(url))
+    if (init.method === 'GET' && reqUrl.pathname === '/api/v1/knowledge/doc-1') {
+      return jsonResponse({ success: true, data: { id: 'doc-1', knowledge_base_id: 'kb-1', title: 'A', updated_at: 't1' } })
+    }
+    if (init.method === 'GET' && reqUrl.pathname === '/api/v1/knowledge-bases/kb-1/move-targets') {
+      return jsonResponse({ success: true, data: [] })
+    }
+    throw new Error(`Unhandled route: ${init.method} ${reqUrl.pathname}`)
+  })
+  const move = new Map(createTools(client, cfg).map(t => [t.name, t])).get('weknora_admin_move_documents')
+
+  await assert.rejects(
+    move.execute({ knowledge_ids: ['doc-1'], target_knowledge_base_id: 'kb-2' }, { ...APPROVAL_CONTEXT, signal: AbortSignal.timeout(2000) }),
+    /not a valid move target/,
+  )
+})
+
+test('download_document refuses a directory outside the session workspace', async () => {
+  const cfg = resolveConfig({ apiKey: 'sk-test', tools: { downloadDocuments: true } }, NO_ENV)
+  const client = new WeknoraAdminClient(cfg, async (url, init) => {
+    const reqUrl = new URL(String(url))
+    if (init.method === 'GET' && reqUrl.pathname === '/api/v1/knowledge/doc-1') {
+      return jsonResponse({ success: true, data: { id: 'doc-1', knowledge_base_id: 'kb-1', file_name: 'a.pdf' } })
+    }
+    throw new Error(`Unhandled route: ${init.method} ${reqUrl.pathname}`)
+  })
+  const download = new Map(createTools(client, cfg).map(t => [t.name, t])).get('weknora_admin_download_document')
+
+  await assert.rejects(
+    download.execute({ knowledge_id: 'doc-1', dir: '..' }, { signal: AbortSignal.timeout(2000) }),
+    /inside the current workspace/,
+  )
+})
+
+test('import_faq_entries defaults to a dry run and only writes after explicit dry_run:false', async () => {
+  const bodies = []
+  const cfg = resolveConfig({ apiKey: 'sk-test', tools: { faqWrite: true } }, NO_ENV)
+  const client = new WeknoraAdminClient(cfg, async (url, init) => {
+    const reqUrl = new URL(String(url))
+    if (init.method === 'POST' && reqUrl.pathname === '/api/v1/knowledge-bases/kb-1/faq/entries') {
+      bodies.push(JSON.parse(String(init.body)))
+      return jsonResponse({ success: true, data: { task_id: 'task-1' } })
+    }
+    if (init.method === 'GET' && reqUrl.pathname === '/api/v1/knowledge-bases/kb-1') {
+      return jsonResponse({ success: true, data: { id: 'kb-1', name: 'FAQ' } })
+    }
+    throw new Error(`Unhandled route: ${init.method} ${reqUrl.pathname}`)
+  })
+  const tool = new Map(createTools(client, cfg).map(t => [t.name, t])).get('weknora_admin_import_faq_entries')
+  const entry = { standard_question: 'Q?', answers: ['A.'] }
+
+  const dry = await invoke(tool, { knowledge_base_id: 'kb-1', entries: [entry] }, { ...APPROVAL_CONTEXT })
+  assert.equal(bodies[0].dry_run, true)
+  assert.equal(dry.value.dry_run, true)
+
+  await assert.rejects(
+    tool.execute({ knowledge_base_id: 'kb-1', entries: [entry], dry_run: false }, { ...APPROVAL_CONTEXT, signal: AbortSignal.timeout(2000) }),
+    /requires an interactive DSH approval/,
+  )
+})
+
+test('update_faq_entry merges the given fields over the current entry before PUT', async () => {
+  const requests = []
+  const cfg = resolveConfig({ apiKey: 'sk-test', tools: { faqWrite: true } }, NO_ENV)
+  const client = new WeknoraAdminClient(cfg, async (url, init) => {
+    const reqUrl = new URL(String(url))
+    const body = init.body ? JSON.parse(String(init.body)) : undefined
+    requests.push({ method: init.method, path: reqUrl.pathname, body })
+    if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-1/faq/entries/7' && init.method === 'GET') {
+      return jsonResponse({
+        success: true,
+        data: { standard_question: 'Q1', answers: ['A1'], similar_questions: ['S1'], is_enabled: true },
+      })
+    }
+    if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-1/faq/entries/7' && init.method === 'PUT') {
+      return jsonResponse({ success: true, data: { ...body, id: 7 } })
+    }
+    if (reqUrl.pathname === '/api/v1/knowledge-bases/kb-1' && init.method === 'GET') {
+      return jsonResponse({ success: true, data: { id: 'kb-1', name: 'FAQ' } })
+    }
+    throw new Error(`Unhandled route: ${init.method} ${reqUrl.pathname}`)
+  })
+  const tool = new Map(createTools(client, cfg, async () => 'allowed-once').map(t => [t.name, t]))
+    .get('weknora_admin_update_faq_entry')
+
+  const result = await invoke(tool, { knowledge_base_id: 'kb-1', entry_id: 7, standard_question: 'Q2' }, { ...APPROVAL_CONTEXT })
+  assert.equal(result.value.entry_id, 7)
+  assert.deepEqual(requests.at(-1).body, {
+    standard_question: 'Q2',
+    answers: ['A1'],
+    similar_questions: ['S1'],
+    is_enabled: true,
+  })
+})
+
+test('FAQ update and delete stop if the entry changes during approval', async () => {
+  const cfg = resolveConfig({ apiKey: 'sk-test', tools: { faqWrite: true } }, NO_ENV)
+  let approved = false
+  const client = new WeknoraAdminClient(cfg, async (url, init) => {
+    assert.equal(init.method, 'GET', 'stale approval must never send a write')
+    const route = new URL(url).pathname
+    if (route.endsWith('/faq/entries/7')) {
+      return jsonResponse({ data: {
+        id: 7, knowledge_base_id: 'kb-1', standard_question: 'Q', updated_at: 'same-clock',
+        answers: [approved ? 'concurrent edit' : 'original'],
+      } })
+    }
+    return jsonResponse({ data: { id: 'kb-1', name: 'FAQ' } })
+  })
+  const tools = new Map(createTools(client, cfg, async () => {
+    approved = true
+    return 'allowed-once'
+  }).map(tool => [tool.name, tool]))
+  for (const suffix of ['update_faq_entry', 'delete_faq_entry']) {
+    approved = false
+    const args = { knowledge_base_id: 'kb-1', entry_id: 7 }
+    if (suffix === 'update_faq_entry') args.answers = ['replacement']
+    await assert.rejects(invoke(tools.get('weknora_admin_' + suffix), args, APPROVAL_CONTEXT), /changed during approval/)
+  }
+})
+
+test('move targets and move/FAQ progress enforce configured knowledge base scope', async () => {
+  const cfg = resolveConfig({
+    apiKey: 'sk-test', allowedKnowledgeBaseIds: ['kb-1', 'kb-2'], tools: { moveDocuments: true, faqRead: true },
+  }, NO_ENV)
+  const client = new WeknoraAdminClient(cfg, async url => {
+    const route = new URL(url).pathname
+    if (route.endsWith('/move-targets')) {
+      return jsonResponse({ data: [{ id: 'kb-2', name: 'Allowed' }, { id: 'outside', name: 'Restricted' }] })
+    }
+    if (route.includes('/knowledge/move/progress/')) {
+      return jsonResponse({ data: { source_kb_id: 'kb-1', target_kb_id: 'outside', status: 'completed', failed: 0 } })
+    }
+    if (route.includes('/faq/import/progress/')) {
+      return jsonResponse({ data: { kb_id: 'outside', status: 'completed', failed_entries: ['restricted'] } })
+    }
+    throw new Error(`Unexpected route ${route}`)
+  })
+  const tools = new Map(createTools(client, cfg).map(tool => [tool.name, tool]))
+  const targets = await invoke(tools.get('weknora_admin_list_move_targets'), { knowledge_base_id: 'kb-1' })
+  assert.deepEqual(targets.value.targets.map(target => target.knowledge_base_id), ['kb-2'])
+  for (const suffix of ['get_move_progress', 'get_faq_import_progress']) {
+    await assert.rejects(invoke(tools.get('weknora_admin_' + suffix), { task_id: 'job' }), /not in allowedKnowledgeBaseIds/)
+  }
+})
+
+test('move keeps the task ID on polling errors and later verifies each document', async () => {
+  const cfg = resolveConfig({ apiKey: 'sk-test', tools: { moveDocuments: true } }, NO_ENV)
+  let submitted = false
+  let progressAvailable = false
+  const client = new WeknoraAdminClient(cfg, async (url, init) => {
+    const route = new URL(url).pathname
+    if (route.endsWith('/move-targets')) return jsonResponse({ data: [{ id: 'kb-2', name: 'Destination' }] })
+    if (route.endsWith('/knowledge-bases/kb-1')) return jsonResponse({ data: { id: 'kb-1', name: 'Source' } })
+    if (route.endsWith('/knowledge/move')) {
+      assert.equal(init.method, 'POST')
+      assert.equal(submitted, false)
+      assert.equal(JSON.parse(init.body).mode, 'reuse_vectors')
+      submitted = true
+      return jsonResponse({ data: { task_id: 'move-1' } })
+    }
+    if (route.endsWith('/move/progress/move-1')) {
+      if (!progressAvailable) return jsonResponse({ message: 'try later' }, 503)
+      return jsonResponse({ data: { source_kb_id: 'kb-1', target_kb_id: 'kb-2', status: 'completed', failed: 1 } })
+    }
+    const id = route.split('/').at(-1)
+    if (submitted && id === 'doc-3') return jsonResponse({ message: 'unavailable' }, 404)
+    const kb = submitted && id === 'doc-1' ? 'kb-2' : 'kb-1'
+    return jsonResponse({ data: { id, knowledge_base_id: kb, title: id, updated_at: 't1' } })
+  })
+  const tools = new Map(createTools(client, cfg, async ({ reason }) => {
+    assert.match(reason, /Destination/)
+    return 'allowed-once'
+  }).map(tool => [tool.name, tool]))
+  const ids = ['doc-1', 'doc-2', 'doc-3']
+  const moved = await invoke(tools.get('weknora_admin_move_documents'),
+    { knowledge_ids: ids, target_knowledge_base_id: 'kb-2' }, APPROVAL_CONTEXT)
+  assert.equal(moved.value.task_id, 'move-1')
+  assert.match(moved.value.polling_error, /503/)
+  progressAvailable = true
+  const progress = await invoke(tools.get('weknora_admin_get_move_progress'), { task_id: 'move-1', knowledge_ids: ids })
+  assert.deepEqual(progress.value.verification, {
+    moved_ids: ['doc-1'], still_in_source_ids: ['doc-2'], unverified_ids: ['doc-3'],
+  })
+})
+
+test('batch download accepts 200 documents, reports skips, and refuses to overwrite the ZIP', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'weknora-download-test-'))
+  try {
+    const cfg = resolveConfig({ apiKey: 'sk-test', tools: { downloadDocuments: true } }, NO_ENV)
+    const ids = Array.from({ length: 200 }, (_, index) => `doc-${index}`)
+    const archive = Buffer.from('504b0506000000000000000000000000000000000000', 'hex')
+    const client = new WeknoraAdminClient(cfg, async (url, init) => {
+      const route = new URL(url).pathname
+      if (route.endsWith('/batch-download')) {
+        assert.deepEqual(JSON.parse(init.body), { ids: ids.slice(1) })
+        return new Response(archive, { headers: { 'Content-Type': 'application/zip' } })
+      }
+      const id = route.split('/').at(-1)
+      return jsonResponse({ data: { id, knowledge_base_id: 'kb-1', file_path: id === 'doc-0' ? '' : 'local://original' } })
+    })
+    const tool = createTools(client, cfg).find(tool => tool.name === 'weknora_admin_download_documents')
+    const exec = { agent: { session: { header: { cwd: root } } } }
+    const args = { knowledge_base_id: 'kb-1', knowledge_ids: ids }
+    const saved = await invoke(tool, args, exec)
+    assert.match(saved.text, /Saved 199 document/)
+    assert.deepEqual(saved.value.skipped_ids, ['doc-0'])
+    assert.deepEqual(await readFile(saved.value.path), archive)
+    await assert.rejects(invoke(tool, args, exec), /EEXIST/)
+    await assert.rejects(invoke(tool, { ...args, knowledge_ids: [...ids, 'doc-200'] }, exec), /at most 200/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('single FAQ creation and chunk preview send their native request bodies', async () => {
+  const cfg = resolveConfig({ apiKey: 'sk-test', tools: { faqWrite: true, chunkerPreview: true } }, NO_ENV)
+  const client = new WeknoraAdminClient(cfg, async (url, init) => {
+    const route = new URL(url).pathname
+    assert.equal(init.method, 'POST')
+    const body = JSON.parse(init.body)
+    if (route.endsWith('/faq/entry')) {
+      assert.deepEqual(body, { standard_question: 'Q', answers: ['A'] })
+      return jsonResponse({ data: { ...body, id: 7 } })
+    }
+    assert.ok(route.endsWith('/chunker/preview'))
+    assert.deepEqual(body, {
+      text: '  a\nb\n  ', chunking_config: { separators: ['\n## ', '\n', ' '], strategy: 'heading', enable_parent_child: true },
+    })
+    return jsonResponse({ data: { selected_tier: 'heading', chunks: [{ content: 'sample' }] } })
+  })
+  const tools = new Map(createTools(client, cfg).map(tool => [tool.name, tool]))
+  const faq = await invoke(tools.get('weknora_admin_create_faq_entry'), {
+    knowledge_base_id: 'kb-1', standard_question: 'Q', answers: ['A'],
+  })
+  assert.equal(faq.value.entry_id, 7)
+  const preview = await invoke(tools.get('weknora_admin_chunker_preview'), {
+    text: '  a\nb\n  ', separators: ['\n## ', '\n', ' '], strategy: 'heading', enable_parent_child: true,
+  })
+  assert.equal(preview.value.selected_tier, 'heading')
 })
